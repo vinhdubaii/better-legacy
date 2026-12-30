@@ -69,8 +69,7 @@ fn default_data_dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         var("APPDATA")
     } else {
-        var("XDG_DATA_HOME")
-            .or_else(|| var("HOME").map(|home| home.join(".local/share")))
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
     };
     base.map(|base| base.join("better-legacy"))
 }
