@@ -12,6 +12,7 @@ publish = false
 better-legacy-core = { path = "crates/core" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+regex-lite = "0.1"
 reqwest = { version = "0.13", default-features = false, features = [
     "http2",
     "rustls",
@@ -23,6 +24,7 @@ sha1 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+windows-version = "0.101"
 
 [profile.release]
 lto = true

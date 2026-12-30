@@ -12,7 +12,7 @@ pub enum Error {
     #[error("network request to {url} failed")]
     Network { url: String, source: BoxError },
 
-    #[error("failed to write {}", .path.display())]
+    #[error("failed to access {}", .path.display())]
     Io {
         path: PathBuf,
         source: std::io::Error,
@@ -36,4 +36,27 @@ pub enum Error {
 
     #[error("unknown version: {0:?}")]
     UnknownVersion(String),
+
+    #[error("version {id} is not supported yet: {reason}")]
+    UnsupportedVersion { id: String, reason: &'static str },
+
+    #[error("unsafe path in remote metadata: {0:?}")]
+    UnsafePath(String),
+
+    #[error("invalid remote metadata: {0}")]
+    InvalidMetadata(String),
+
+    #[error("size mismatch for {url}: expected {expected} bytes, got {actual}")]
+    SizeMismatch {
+        url: String,
+        expected: u64,
+        actual: u64,
+    },
+
+    #[error("SHA1 mismatch for {url}: expected {expected}, got {actual}")]
+    HashMismatch {
+        url: String,
+        expected: String,
+        actual: String,
+    },
 }

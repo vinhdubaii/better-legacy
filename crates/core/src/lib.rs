@@ -1,16 +1,27 @@
 //! Launcher logic for Better Legacy. This crate has no UI.
 
+mod assets;
+mod download;
 mod error;
 mod fetch;
 mod files;
+mod install;
+pub mod libraries;
 pub mod manifest;
+mod paths;
+pub mod rules;
 mod store;
 pub mod version;
 mod version_id;
 
+pub use download::{DownloadOptions, Progress, Summary};
 pub use error::{Error, Result};
-pub use fetch::{BoxError, Fetch, FetchResult, HttpFetcher};
+pub use fetch::{
+    BoxError, ChunkResult, ChunkStream, Fetch, FetchResult, FetchStream, HttpFetcher, HttpStatus,
+};
+pub use install::Installer;
 pub use manifest::{ManifestVersion, VersionManifest, VersionType};
+pub use rules::Platform;
 pub use store::{FetchedManifest, MetadataStore};
 pub use version::VersionInfo;
 pub use version_id::VersionId;

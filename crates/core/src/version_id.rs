@@ -44,7 +44,7 @@ fn is_safe(id: &str) -> bool {
 }
 
 /// Windows reserves these device names, with or without an extension.
-fn is_reserved(id: &str) -> bool {
+pub(crate) fn is_reserved(id: &str) -> bool {
     let stem = id.split('.').next().unwrap_or(id);
     let stem = stem.trim_end().to_ascii_uppercase();
     let port = stem
