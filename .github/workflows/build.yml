@@ -26,3 +26,13 @@ jobs:
           name: better-legacy-windows
           path: target/release/better-legacy.exe
           if-no-files-found: error
+
+      # For testing only: this build has the offline placeholder session, which
+      # release builds do not.
+      - run: cargo build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: better-legacy-windows-dev
+          path: target/debug/better-legacy.exe
+          if-no-files-found: error
