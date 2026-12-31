@@ -12,6 +12,7 @@ publish = false
 better-legacy-core = { path = "crates/core" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+md-5 = "0.11"
 regex-lite = "0.1"
 reqwest = { version = "0.13", default-features = false, features = [
     "http2",
@@ -25,6 +26,12 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 windows-version = "0.101"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Checking game files hashes hundreds of megabytes, which is very slow in an
+# unoptimized build.
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 lto = true

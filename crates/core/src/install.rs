@@ -89,17 +89,14 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
         let Some(client) = &info.downloads.client else {
             return Err(missing(id, "client download"));
         };
-        let mut jar = self.data_dir.join("versions");
-        jar.push(id.as_str());
-        jar.push(format!("{id}.jar"));
         let mut files = vec![FileTask {
             url: client.url.clone(),
-            path: jar,
+            path: client_jar(&self.data_dir, id),
             sha1: client.sha1.to_ascii_lowercase(),
             size: client.size,
         }];
 
-        let libraries_dir = self.data_dir.join("libraries");
+        let libraries_dir = libraries_dir(&self.data_dir);
         for library in libraries::resolve(&info.libraries, &self.platform)? {
             let artifact = library.artifact;
             files.push(FileTask {
@@ -113,10 +110,9 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
         let logging = info.logging.as_ref();
         if let Some(config) = logging.and_then(|logging| logging.client.as_ref()) {
             let file = &config.file;
-            let name = paths::file_name(&file.id)?;
             files.push(FileTask {
                 url: file.url.clone(),
-                path: self.data_dir.join("assets/log_configs").join(name),
+                path: log_config(&self.data_dir, &file.id)?,
                 sha1: file.sha1.to_ascii_lowercase(),
                 size: file.size,
             });
@@ -157,6 +153,25 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
         }
         Ok(())
     }
+}
+
+/// The directory of one version.
+pub(crate) fn version_dir(data_dir: &Path, id: &VersionId) -> PathBuf {
+    data_dir.join("versions").join(id.as_str())
+}
+
+pub(crate) fn client_jar(data_dir: &Path, id: &VersionId) -> PathBuf {
+    version_dir(data_dir, id).join(format!("{id}.jar"))
+}
+
+pub(crate) fn libraries_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("libraries")
+}
+
+/// Where the logging config called `name` is kept.
+pub(crate) fn log_config(data_dir: &Path, name: &str) -> Result<PathBuf> {
+    let name = paths::file_name(name)?;
+    Ok(data_dir.join("assets/log_configs").join(name))
 }
 
 fn missing(id: &VersionId, what: &str) -> Error {

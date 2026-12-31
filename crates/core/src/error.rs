@@ -68,4 +68,19 @@ pub enum Error {
         expected: String,
         actual: String,
     },
+
+    #[error("invalid player name {0:?}: use 1 to 16 letters, digits or underscores")]
+    InvalidPlayerName(String),
+
+    #[error("failed to unpack {}", .path.display())]
+    Archive {
+        path: PathBuf,
+        source: zip::result::ZipError,
+    },
+
+    #[error("unresolved placeholder ${{{0}}} in a launch argument")]
+    UnresolvedPlaceholder(String),
+
+    #[error("cannot start the game: {0}")]
+    Launch(String),
 }

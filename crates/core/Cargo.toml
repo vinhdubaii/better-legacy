@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+md-5.workspace = true
 regex-lite.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -14,6 +15,7 @@ sha1.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-version.workspace = true

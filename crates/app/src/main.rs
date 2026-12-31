@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use better_legacy_core::{
-    APP_NAME, DownloadOptions, HttpFetcher, Installer, JavaInstall, MetadataStore, Platform,
-    Progress, Summary, VersionId, VersionInfo, VersionManifest, VersionType, check_java,
+    APP_NAME, DownloadOptions, HttpFetcher, Installer, JavaInstall, LaunchCommand, LaunchOptions,
+    MetadataStore, Platform, Progress, Session, Summary, VersionId, VersionInfo, VersionManifest,
+    VersionType, check_java, prepare, run,
 };
 use clap::{Parser, Subcommand};
 
@@ -49,6 +50,26 @@ enum Command {
         /// A version ID, or "latest" for the latest release
         id: String,
     },
+    /// Get a version ready and start the game
+    Launch(LaunchArgs),
+}
+
+#[derive(clap::Args)]
+struct LaunchArgs {
+    /// A version ID, or "latest" for the latest release
+    id: String,
+    /// Player name: 1 to 16 letters, digits or underscores
+    #[arg(long)]
+    username: String,
+    /// Largest Java heap, in MiB [default: the version's own setting]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(512..))]
+    memory: Option<u32>,
+    /// Where the game keeps worlds and settings [default: <data-dir>/game]
+    #[arg(long)]
+    game_dir: Option<PathBuf>,
+    /// Do everything except start the game, and print the command
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[tokio::main]
@@ -82,6 +103,13 @@ async fn main() -> Result<()> {
             let id = resolve_id(&manifest, &id);
             let info = store.version(&manifest, id).await?;
             java(fetcher, &data_dir, &info).await?;
+        }
+        Command::Launch(args) => {
+            // Fails before the downloads if this build cannot start the game.
+            let session = session(&args.username, args.dry_run)?;
+            let id = VersionId::new(resolve_id(&manifest, &args.id))?;
+            let info = store.version(&manifest, id.as_str()).await?;
+            launch(fetcher, &data_dir, &id, &info, session, args).await?;
         }
     }
     Ok(())
@@ -139,6 +167,83 @@ async fn java(fetcher: HttpFetcher, data_dir: &Path, info: &VersionInfo) -> Resu
 
     let version = check_java(&java.runtime.java)?;
     writeln!(io::stdout(), "{version}")?;
+    Ok(())
+}
+
+/// Debug builds use a stand-in until accounts are supported.
+#[cfg(debug_assertions)]
+fn session(username: &str, _dry_run: bool) -> Result<Session> {
+    let session = Session::development(username)?;
+    eprintln!("warning: development build: offline placeholder session, not an account login");
+    Ok(session)
+}
+
+/// Release builds cannot log in yet, so they can only show the command.
+#[cfg(not(debug_assertions))]
+fn session(username: &str, dry_run: bool) -> Result<Session> {
+    anyhow::ensure!(
+        dry_run,
+        "account login is not available yet, so this build cannot start the game \
+         (--dry-run still works)"
+    );
+    Ok(Session::preview(username)?)
+}
+
+async fn launch(
+    fetcher: HttpFetcher,
+    data_dir: &Path,
+    id: &VersionId,
+    info: &VersionInfo,
+    session: Session,
+    args: LaunchArgs,
+) -> Result<()> {
+    let platform = Platform::target();
+    let options = DownloadOptions::default();
+    let installer = Installer::new(data_dir, fetcher, platform.clone(), options);
+
+    eprintln!("Checking game files for {id}");
+    let terminal = io::stderr().is_terminal();
+    let result = installer
+        .install(id, info, progress_printer(terminal))
+        .await;
+    end_progress(terminal);
+    result?;
+    let java = install_java(&installer, info).await?;
+
+    let options = LaunchOptions {
+        data_dir: data_dir.to_owned(),
+        game_dir: args.game_dir.unwrap_or_else(|| data_dir.join("game")),
+        java: java.runtime.java,
+        memory: args.memory,
+        jvm_arguments: Vec::new(),
+    };
+    // A command that is only shown never holds the token.
+    let session = if args.dry_run {
+        session.redacted()
+    } else {
+        session
+    };
+    let command = prepare(id, info, &platform, &session, &options)?;
+    if args.dry_run {
+        print_command(&mut io::stdout().lock(), &command)?;
+        return Ok(());
+    }
+
+    eprintln!("Starting Minecraft {id}");
+    let status = run(&command, &session.access_token, io::stdout(), io::stderr())?;
+    anyhow::ensure!(status.success(), "the game exited with {status}");
+    eprintln!("The game exited with {status}");
+    Ok(())
+}
+
+/// One argument per line. Nothing is quoted: it is not meant for a shell.
+fn print_command(out: &mut impl Write, command: &LaunchCommand) -> io::Result<()> {
+    writeln!(out, "Program:   {}", command.java.display())?;
+    writeln!(out, "Directory: {}", command.game_dir.display())?;
+    writeln!(out, "Arguments:")?;
+    for argument in &command.arguments {
+        writeln!(out, "  {argument}")?;
+    }
     Ok(())
 }
 
