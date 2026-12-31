@@ -6,6 +6,7 @@ mod error;
 mod fetch;
 mod files;
 mod install;
+mod java;
 pub mod libraries;
 pub mod manifest;
 mod paths;
@@ -20,6 +21,7 @@ pub use fetch::{
     BoxError, ChunkResult, ChunkStream, Fetch, FetchResult, FetchStream, HttpFetcher, HttpStatus,
 };
 pub use install::Installer;
+pub use java::{JAVA_INDEX_URL, JavaInstall, JavaRuntime, check_java};
 pub use manifest::{ManifestVersion, VersionManifest, VersionType};
 pub use rules::Platform;
 pub use store::{FetchedManifest, MetadataStore};

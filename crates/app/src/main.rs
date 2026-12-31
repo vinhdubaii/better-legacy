@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use better_legacy_core::{
-    APP_NAME, DownloadOptions, HttpFetcher, Installer, MetadataStore, Platform, Progress, Summary,
-    VersionId, VersionInfo, VersionManifest, VersionType,
+    APP_NAME, DownloadOptions, HttpFetcher, Installer, JavaInstall, MetadataStore, Platform,
+    Progress, Summary, VersionId, VersionInfo, VersionManifest, VersionType, check_java,
 };
 use clap::{Parser, Subcommand};
 
@@ -36,13 +36,18 @@ enum Command {
         /// A version ID, or "latest" for the latest release
         id: String,
     },
-    /// Download everything a version needs, except Java
+    /// Download everything a version needs, including Java
     Download {
         /// A version ID, or "latest" for the latest release
         id: String,
         /// Download again files that are already there and valid
         #[arg(long)]
         force: bool,
+    },
+    /// Install the Java runtime of a version and check that it runs
+    Java {
+        /// A version ID, or "latest" for the latest release
+        id: String,
     },
 }
 
@@ -73,6 +78,11 @@ async fn main() -> Result<()> {
             let info = store.version(&manifest, id.as_str()).await?;
             download(fetcher, &data_dir, &id, &info, force).await?;
         }
+        Command::Java { id } => {
+            let id = resolve_id(&manifest, &id);
+            let info = store.version(&manifest, id).await?;
+            java(fetcher, &data_dir, &info).await?;
+        }
     }
     Ok(())
 }
@@ -102,12 +112,56 @@ async fn download(
     let result = installer
         .install(id, info, progress_printer(terminal))
         .await;
-    if terminal {
-        // Ends the line that the progress printer keeps rewriting.
-        eprintln!();
-    }
-    print_summary(&mut io::stdout().lock(), &result?, data_dir)?;
+    end_progress(terminal);
+    let game = result?;
+    let java = install_java(&installer, info).await?;
+
+    let out = &mut io::stdout().lock();
+    writeln!(out, "Game files")?;
+    print_summary(out, &game)?;
+    writeln!(out, "{}", runtime_name(&java))?;
+    print_summary(out, &java.summary)?;
+    writeln!(out, "Java:            {}", java.runtime.javaw.display())?;
+    writeln!(out, "Data directory:  {}", data_dir.display())?;
     Ok(())
+}
+
+async fn java(fetcher: HttpFetcher, data_dir: &Path, info: &VersionInfo) -> Result<()> {
+    let options = DownloadOptions::default();
+    let installer = Installer::new(data_dir, fetcher, Platform::target(), options);
+    let java = install_java(&installer, info).await?;
+    {
+        let out = &mut io::stdout().lock();
+        writeln!(out, "{}", runtime_name(&java))?;
+        print_summary(out, &java.summary)?;
+        writeln!(out, "Java:            {}", java.runtime.java.display())?;
+    }
+
+    let version = check_java(&java.runtime.java)?;
+    writeln!(io::stdout(), "{version}")?;
+    Ok(())
+}
+
+/// Installs the runtime of `info`, showing progress and any warning.
+async fn install_java(installer: &Installer, info: &VersionInfo) -> Result<JavaInstall> {
+    eprintln!("Checking and downloading Java");
+    let terminal = io::stderr().is_terminal();
+    let result = installer
+        .install_java(info.java_version.as_ref(), progress_printer(terminal))
+        .await;
+    end_progress(terminal);
+    let mut java = result?;
+
+    if let Some(reason) = java.stale_reason.take() {
+        let reason = anyhow::Error::new(reason);
+        eprintln!("warning: could not check for a newer Java runtime ({reason:#})");
+    }
+    Ok(java)
+}
+
+fn runtime_name(java: &JavaInstall) -> String {
+    let runtime = &java.runtime;
+    format!("Java runtime {} {}", runtime.component, runtime.version)
 }
 
 /// Prints progress to stderr, often on a terminal and sparingly in a log.
@@ -117,24 +171,40 @@ fn progress_printer(terminal: bool) -> impl Fn(Progress) + Send + Sync + 'static
     } else {
         Duration::from_secs(5)
     };
-    let last = Mutex::new(None::<Instant>);
+    // When the last report was printed, and how long it was.
+    let last = Mutex::new((None::<Instant>, 0));
 
     move |progress| {
         let Ok(mut last) = last.lock() else { return };
+        let (printed, width) = *last;
         let done = progress.files_done == progress.files_total;
-        if !done && last.is_some_and(|last| last.elapsed() < interval) {
+        if !done && printed.is_some_and(|printed| printed.elapsed() < interval) {
             return;
         }
-        *last = Some(Instant::now());
 
         let line = progress_line(&progress);
+        *last = (Some(Instant::now()), line.len());
         // A failed progress report must not stop the download.
         let _ = if terminal {
-            // Clears the rest of the line, which may hold a longer report.
-            write!(io::stderr(), "\r{line}\x1b[K")
+            write!(io::stderr(), "{}", overwrite(&line, width))
         } else {
             writeln!(io::stderr(), "{line}")
         };
+    }
+}
+
+/// Replaces the current terminal line, which holds `width` characters.
+///
+/// Padding with spaces works everywhere. The console of `cmd.exe` prints ANSI
+/// escapes as text unless virtual terminal processing is turned on.
+fn overwrite(line: &str, width: usize) -> String {
+    format!("\r{line:<width$}")
+}
+
+/// Ends the line that the progress printer keeps rewriting.
+fn end_progress(terminal: bool) {
+    if terminal {
+        eprintln!();
     }
 }
 
@@ -149,7 +219,7 @@ fn progress_line(progress: &Progress) -> String {
     )
 }
 
-fn print_summary(out: &mut impl Write, summary: &Summary, data_dir: &Path) -> io::Result<()> {
+fn print_summary(out: &mut impl Write, summary: &Summary) -> io::Result<()> {
     let downloaded = format_size(summary.bytes_downloaded);
     let skipped = format_size(summary.bytes_skipped);
 
@@ -162,8 +232,7 @@ fn print_summary(out: &mut impl Write, summary: &Summary, data_dir: &Path) -> io
         out,
         "Already present: {} files, {skipped}",
         summary.files_skipped
-    )?;
-    writeln!(out, "Data directory:  {}", data_dir.display())
+    )
 }
 
 /// `%APPDATA%\better-legacy` on Windows, the XDG data directory elsewhere.
@@ -241,5 +310,12 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_shorter_progress_line_covers_the_longer_one() {
+        assert_eq!(overwrite("abc", 0), "\rabc");
+        assert_eq!(overwrite("abc", 5), "\rabc  ");
+        assert_eq!(overwrite("abcdef", 5), "\rabcdef");
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::manifest::VersionType;
 
@@ -50,7 +50,7 @@ pub struct Downloads {
     pub server_mappings: Option<Download>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Download {
     pub sha1: String,
     pub size: u64,

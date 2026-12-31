@@ -46,6 +46,15 @@ pub enum Error {
     #[error("invalid remote metadata: {0}")]
     InvalidMetadata(String),
 
+    #[error("Mojang has no {component} Java runtime for {platform}")]
+    RuntimeUnavailable {
+        component: String,
+        platform: &'static str,
+    },
+
+    #[error("Java at {} did not run: {reason}", .path.display())]
+    JavaFailed { path: PathBuf, reason: String },
+
     #[error("size mismatch for {url}: expected {expected} bytes, got {actual}")]
     SizeMismatch {
         url: String,

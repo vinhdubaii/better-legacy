@@ -1,4 +1,4 @@
-//! Puts everything a version needs, except Java, under the data directory.
+//! Puts the game files of a version under the data directory. Java is in `java`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -16,10 +16,10 @@ use crate::version::VersionInfo;
 use crate::version_id::VersionId;
 
 pub struct Installer<F = HttpFetcher> {
-    data_dir: PathBuf,
-    fetcher: Arc<F>,
-    platform: Platform,
-    options: DownloadOptions,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) fetcher: Arc<F>,
+    pub(crate) platform: Platform,
+    pub(crate) options: DownloadOptions,
 }
 
 impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
@@ -167,7 +167,7 @@ fn missing(id: &VersionId, what: &str) -> Error {
 ///
 /// Versions do list some libraries twice. Windows ignores case in file names,
 /// so the comparison does too.
-fn without_duplicates(files: Vec<FileTask>) -> Result<Vec<FileTask>> {
+pub(crate) fn without_duplicates(files: Vec<FileTask>) -> Result<Vec<FileTask>> {
     let mut seen = HashMap::new();
     let mut unique = Vec::with_capacity(files.len());
     for file in files {

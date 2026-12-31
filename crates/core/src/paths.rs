@@ -25,6 +25,33 @@ pub(crate) fn relative(path: &str) -> Result<PathBuf> {
     }
 }
 
+/// A `/` separated path from a Java runtime manifest.
+///
+/// Runtimes use characters that [`relative`] refuses, such as the `@` in
+/// `lib/deploy/splash@2x.gif`. This accepts any printable ASCII that Windows
+/// allows in a file name, and nothing that could leave the directory.
+pub(crate) fn runtime_relative(path: &str) -> Result<PathBuf> {
+    if path.split('/').all(is_safe_in_runtime) {
+        Ok(path.split('/').collect())
+    } else {
+        Err(Error::UnsafePath(path.to_owned()))
+    }
+}
+
+fn is_safe_in_runtime(name: &str) -> bool {
+    // `\\` is a separator, `:` starts a drive or a stream, and Windows refuses
+    // the rest.
+    let forbidden = ['\\', ':', '<', '>', '"', '|', '?', '*'];
+    let allowed = |c: char| (c.is_ascii_graphic() || c == ' ') && !forbidden.contains(&c);
+
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LENGTH
+        && name.chars().all(allowed)
+        // Windows drops trailing dots and spaces. This also rejects "." and "..".
+        && !name.ends_with(['.', ' '])
+        && !is_reserved(name)
+}
+
 /// An allow list, so separators, drive letters and streams cannot get through.
 fn is_safe(name: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+');
@@ -74,5 +101,58 @@ mod tests {
         }
         assert!(file_name("a/b").is_err());
         assert!(file_name("..").is_err());
+    }
+
+    #[test]
+    fn runtime_paths_may_use_more_characters() {
+        let paths = [
+            "lib/deploy/splash@2x.gif",
+            "legal/java.base/LICENSE",
+            "a b/c (1) [2] {3} $x #y %z !'&,;=^`~.txt",
+            ".hidden",
+        ];
+        for path in paths {
+            assert!(runtime_relative(path).is_ok(), "{path:?}");
+        }
+        // The library rules stay strict.
+        assert!(relative("lib/deploy/splash@2x.gif").is_err());
+    }
+
+    #[test]
+    fn runtime_paths_cannot_escape_or_confuse_windows() {
+        let paths = [
+            "",
+            "/bin/java.exe",
+            "../java.exe",
+            "bin/../../java.exe",
+            "bin//java.exe",
+            "bin/./java.exe",
+            "bin/",
+            "bin\\..\\java.exe",
+            "\\\\server\\share",
+            "C:/java.exe",
+            "C:java.exe",
+            "bin/java.exe:stream",
+            "bin/CON",
+            "bin/nul.dll",
+            "bin/Com1.txt",
+            "bin/CONOUT$",
+            "bin/trailing.",
+            "bin/trailing ",
+            "trailing /java.exe",
+            "bin/.../java.exe",
+            "bin/a<b",
+            "bin/a>b",
+            "bin/a|b",
+            "bin/a?b",
+            "bin/a*b",
+            "bin/a\"b",
+            "bin/a\nb",
+            "bin/a\0b",
+            "bin/COM\u{b9}",
+        ];
+        for path in paths {
+            assert!(runtime_relative(path).is_err(), "{path:?}");
+        }
     }
 }
