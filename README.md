@@ -8,9 +8,10 @@ A lightweight Minecraft: Java Edition launcher written in Rust.
 
 Phase 5: there is a window as well as a command line tool. Both read version
 metadata, download game files, install the Java runtime a version asks for and
-start the game. **Account login is not available yet**, so release builds cannot
-start the game. Only development builds can, with an offline placeholder.
-The window has not been tried on Windows with a real game yet.
+start the game. **Account login is not available yet** in release builds, so
+they cannot start the game. Development builds can, with an [Ely.by
+account](#elyby-accounts-development-builds) or an offline placeholder. Neither
+the window nor Ely.by sign-in has been tried on Windows with a real game yet.
 
 | Program | What it is |
 | --- | --- |
@@ -23,8 +24,9 @@ Choose a version and press **Install and play** (release builds: **Install**).
 The buttons below it send feedback, open the game folder, refresh the version
 list and open the menu with preferences, versions and accounts.
 
-- **Accounts:** development builds offer "Offline (development)". Release builds
-  have no account yet, so Play is disabled.
+- **Accounts:** development builds offer "Ely.by" and "Offline (development)".
+  Without an account the large button reads "Add account". Release builds have
+  no account yet, so Play is disabled.
 - **Preferences:** game folder, window size, fullscreen, which versions are
   listed and the largest heap. Nothing changes until Save.
 - **Manage versions:** download a version without playing, or delete its folder.
@@ -56,6 +58,15 @@ better-legacy-cli launch <id> --username <name> --memory 4096 --game-dir <path>
 better-legacy-cli launch <id> --username <name> --dry-run
 ```
 
+Development builds also have:
+
+```
+better-legacy-cli login ely             # asks for username, password and any 2FA code
+better-legacy-cli accounts              # the selected one is marked with *
+better-legacy-cli logout [<name>]       # the name is needed with several Ely.by accounts
+better-legacy-cli launch latest --account <name>
+```
+
 Everything is kept in `%APPDATA%\better-legacy`. Use `--data-dir <path>` to
 change that. If the network is unavailable, the cached version list and Java
 runtime release are used and a warning is printed.
@@ -72,6 +83,8 @@ runtimes/<component>/<platform>.json        its file manifest
 runtimes/<component>/<platform>.release.json
 versions/<id>/natives/                      unpacked native libraries
 game/                                       the default game directory
+ely/<uuid>.token, ely/client-token          Ely.by sign-ins (development builds)
+authlib-injector/                           the Java agent and Ely.by's description
 ```
 
 Every file is checked against its size and SHA1. Running `download` again only
@@ -101,7 +114,8 @@ installed first.
 
 | Option | Meaning |
 | --- | --- |
-| `--username` | 1 to 16 letters, digits or underscores |
+| `--username` | Offline player name: 1 to 16 letters, digits or underscores |
+| `--account <name>` | A saved account instead of `--username` (development builds) |
 | `--memory <MiB>` | Largest heap, replacing the version's own setting (at least 512) |
 | `--game-dir <path>` | Worlds, settings and logs. Default: `<data-dir>/game` |
 | `--dry-run` | Do everything except start the game, and print the command |
@@ -115,6 +129,39 @@ installed first.
 - `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` and `JDK_JAVA_OPTIONS` are ignored.
 - The access token is never printed: it is replaced in `--dry-run` output and in
   what the game prints.
+
+## Ely.by accounts (development builds)
+
+[Ely.by](https://ely.by) does not check that a player owns Minecraft, so this
+sign-in, like the offline placeholder, is compiled into development builds only
+until the launcher can check ownership. Release builds contain neither.
+
+- Sign-in uses the [launcher API](https://docs.ely.by/en/minecraft-auth.html).
+  OAuth2 is not used because it needs a client secret, which an open source
+  desktop program cannot keep.
+- The password is sent over HTTPS and never saved or logged. The token is saved
+  encrypted for the current Windows user (DPAPI) in `ely/`, not in
+  `launcher.json`. If it cannot be decrypted, sign in again.
+- Before each launch the token is checked and, if needed, refreshed. If Ely.by
+  cannot be reached, the game starts with the saved sign-in and says so. That
+  needs one earlier launch of any Ely.by account with a connection.
+- Removing an account deletes its token. Ely.by is asked to invalidate it, but
+  its server currently does not revoke tokens, which expire after two days and
+  can still be renewed by whoever holds a copy. Changing your Ely.by password ends
+  all launcher sessions.
+
+### authlib-injector
+
+The game talks to Ely.by through
+[authlib-injector](https://github.com/yushijinhun/authlib-injector), which is
+licensed under the AGPL-3.0. It is **not part of Better Legacy**: nothing of it
+is bundled or copied. It is downloaded on the first Ely.by launch from
+`authlib-injector.yushi.moe`, checked against the published SHA-256 and kept in
+`authlib-injector/`.
+
+The agent is added as `-javaagent:<path>=ely.by`. When Ely.by cannot be
+reached, it instead gets the full API address and the saved description of it,
+because otherwise it stops the game.
 
 ## Build
 

@@ -14,6 +14,8 @@ use crate::version_id::VersionId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    /// Checking the sign-in. Reported by the caller.
+    Account,
     Metadata,
     GameFiles,
     Java,

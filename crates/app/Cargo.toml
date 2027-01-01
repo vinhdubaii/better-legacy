@@ -10,4 +10,5 @@ better-legacy-core.workspace = true
 eframe.workspace = true
 image.workspace = true
 rfd.workspace = true
+zeroize.workspace = true
 tokio = { workspace = true, features = ["sync"] }

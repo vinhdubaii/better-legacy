@@ -35,6 +35,20 @@ fn message(error: &Error) -> String {
             "Could not reach the download server. Check your internet connection and try again."
                 .to_owned()
         }
+        #[cfg(debug_assertions)]
+        Error::ElyRefused(message) => message.clone(),
+        #[cfg(debug_assertions)]
+        Error::ElyUnreachable(_) => {
+            "Could not reach Ely.by. Check your internet connection and try again.".to_owned()
+        }
+        #[cfg(debug_assertions)]
+        Error::InjectorMismatch { .. } => {
+            "A downloaded file arrived damaged. Try again.".to_owned()
+        }
+        #[cfg(debug_assertions)]
+        Error::SignInAgain(name) => {
+            format!("The sign-in of {name} has expired. Add it again in Manage accounts.")
+        }
         Error::Io { path, .. } => format!(
             "Could not read or write {}. Check that the disk is not full and that no other \
              program is using the file.",

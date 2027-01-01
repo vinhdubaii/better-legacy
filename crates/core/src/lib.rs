@@ -1,9 +1,16 @@
 //! Launcher logic for Better Legacy. This crate has no UI.
 
+mod account;
 mod arguments;
 mod assets;
 mod catalog;
 mod download;
+// Development builds only: Ely.by does not check that a player owns the game.
+#[cfg(debug_assertions)]
+mod ely;
+// Only Ely.by needs it, and dependencies cannot depend on the profile.
+#[cfg(not(debug_assertions))]
+use sha2 as _;
 mod error;
 mod fetch;
 mod files;
@@ -24,8 +31,11 @@ mod store;
 pub mod version;
 mod version_id;
 
+pub use account::{Account, AccountKind, Player, player};
 pub use catalog::{LocalVersion, LocalVersions, delete_version, local_versions, visible_versions};
 pub use download::{DownloadOptions, Progress, Summary};
+#[cfg(debug_assertions)]
+pub use ely::{Accounts, AuthNetwork, Dpapi, HttpAnswer, Protector};
 pub use error::{Error, Result};
 pub use fetch::{
     BoxError, ChunkResult, ChunkStream, Fetch, FetchResult, FetchStream, HttpFetcher, HttpStatus,

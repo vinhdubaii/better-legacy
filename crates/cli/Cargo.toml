@@ -9,4 +9,6 @@ publish.workspace = true
 anyhow.workspace = true
 better-legacy-core.workspace = true
 clap.workspace = true
+rpassword.workspace = true
+zeroize.workspace = true
 tokio.workspace = true

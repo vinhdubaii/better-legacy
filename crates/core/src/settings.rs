@@ -7,17 +7,21 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::account::{Account, AccountKind};
 use crate::error::{Error, Result};
 use crate::files::write_atomic;
+#[cfg(debug_assertions)]
 use crate::session::Session;
 
 const FILE: &str = "launcher.json";
 /// Where a damaged settings file is moved, so it is not simply lost.
 const BACKUP: &str = "launcher.json.bak";
 
-/// Accounts of this kind only work in development builds.
+/// Accounts of these kinds only work in development builds.
 #[cfg(debug_assertions)]
 const OFFLINE: &str = "offline";
+#[cfg(debug_assertions)]
+const ELY: &str = "ely";
 
 pub const MIN_MEMORY: u32 = 512;
 pub const MAX_MEMORY: u32 = 16 * 1024;
@@ -56,9 +60,12 @@ impl Default for Preferences {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Account {
+struct Entry {
     kind: String,
     name: String,
+    /// Only for accounts of a service. Their tokens are stored elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uuid: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,8 +73,11 @@ struct Account {
 pub struct Settings {
     pub preferences: Preferences,
     /// Also holds accounts this build cannot use, so that saving keeps them.
-    accounts: Vec<Account>,
+    accounts: Vec<Entry>,
+    /// The name of the selected account.
     account: Option<String>,
+    /// Its kind, since two kinds may share a name.
+    account_kind: Option<String>,
     /// The selected version. `None` is the latest release.
     pub version: Option<String>,
 }
@@ -127,41 +137,31 @@ impl Settings {
         chosen.unwrap_or_else(|| data_dir.join("game"))
     }
 
-    /// The names of the accounts this build can play with. Release builds have
-    /// none until login is supported.
-    pub fn accounts(&self) -> Vec<&str> {
-        let usable = self.accounts.iter().filter(|account| is_usable(account));
-        usable.map(|account| account.name.as_str()).collect()
+    /// The accounts this build can play with. Release builds have none until
+    /// ownership of the game can be checked.
+    pub fn accounts(&self) -> Vec<Account> {
+        self.accounts.iter().filter_map(usable).collect()
     }
 
     /// The selected account, or the first one.
-    pub fn account(&self) -> Option<&str> {
+    pub fn account(&self) -> Option<Account> {
         let accounts = self.accounts();
-        let selected = accounts
-            .iter()
-            .find(|name| self.account.as_deref() == Some(**name));
-        selected.or_else(|| accounts.first()).copied()
+        let selected = accounts.iter().find(|account| {
+            let kind = self.account_kind.as_deref();
+            self.account.as_deref() == Some(account.name.as_str())
+                && kind.is_none_or(|kind| kind == kind_name(account.kind))
+        });
+        selected.or_else(|| accounts.first()).cloned()
     }
 
-    pub fn select_account(&mut self, name: &str) {
-        self.account = Some(name.to_owned());
+    pub fn select_account(&mut self, account: &Account) {
+        self.account = Some(account.name.clone());
+        self.account_kind = Some(kind_name(account.kind).to_owned());
     }
 
-    pub fn remove_account(&mut self, name: &str) {
+    pub fn remove_account(&mut self, removed: &Account) {
         self.accounts
-            .retain(|account| !(is_usable(account) && account.name == name));
-    }
-
-    /// The session of the selected account.
-    #[cfg(debug_assertions)]
-    pub fn session(&self) -> Result<Option<Session>> {
-        self.account().map(Session::development).transpose()
-    }
-
-    /// There is no way to log in yet.
-    #[cfg(not(debug_assertions))]
-    pub fn session(&self) -> Result<Option<Session>> {
-        Ok(None)
+            .retain(|entry| !usable(entry).is_some_and(|account| account.is_same(removed)));
     }
 
     /// Adds and selects a stand-in account for testing.
@@ -169,25 +169,59 @@ impl Settings {
     pub fn add_offline_account(&mut self, name: &str) -> Result<()> {
         // Checks the name.
         Session::development(name)?;
-        if !self.accounts().contains(&name) {
-            self.accounts.push(Account {
-                kind: OFFLINE.to_owned(),
-                name: name.to_owned(),
-            });
-        }
-        self.select_account(name);
+        self.add(Account {
+            kind: AccountKind::Offline,
+            name: name.to_owned(),
+            uuid: None,
+        });
         Ok(())
+    }
+
+    /// Adds and selects an account, or updates the name of one already there.
+    #[cfg(debug_assertions)]
+    pub fn add(&mut self, new: Account) {
+        let entry = Entry {
+            kind: kind_name(new.kind).to_owned(),
+            name: new.name.clone(),
+            uuid: new.uuid.clone(),
+        };
+        let existing = self
+            .accounts
+            .iter_mut()
+            .find(|entry| usable(entry).is_some_and(|account| account.is_same(&new)));
+        match existing {
+            Some(existing) => *existing = entry,
+            None => self.accounts.push(entry),
+        }
+        self.select_account(&new);
     }
 }
 
 #[cfg(debug_assertions)]
-fn is_usable(account: &Account) -> bool {
-    account.kind == OFFLINE
+fn usable(entry: &Entry) -> Option<Account> {
+    let kind = match entry.kind.as_str() {
+        OFFLINE => AccountKind::Offline,
+        ELY if entry.uuid.is_some() => AccountKind::Ely,
+        _ => return None,
+    };
+    Some(Account {
+        kind,
+        name: entry.name.clone(),
+        uuid: entry.uuid.clone(),
+    })
 }
 
 #[cfg(not(debug_assertions))]
-fn is_usable(_account: &Account) -> bool {
-    false
+fn usable(_entry: &Entry) -> Option<Account> {
+    None
+}
+
+fn kind_name(kind: AccountKind) -> &'static str {
+    match kind {
+        AccountKind::Offline => "offline",
+        #[cfg(debug_assertions)]
+        AccountKind::Ely => ELY,
+    }
 }
 
 /// `%APPDATA%\better-legacy` on Windows, the XDG data directory elsewhere.
@@ -207,7 +241,10 @@ mod tests {
 
     /// A file written by a development build.
     const WITH_OFFLINE_ACCOUNT: &str = r#"{
-        "accounts": [{ "kind": "offline", "name": "Steve" }],
+        "accounts": [
+            { "kind": "offline", "name": "Steve" },
+            { "kind": "ely", "name": "Alex", "uuid": "00000000000000000000000000000001" }
+        ],
         "account": "Steve",
         "version": "26.4.1"
     }"#;
@@ -236,11 +273,12 @@ mod tests {
             version: Some("26.4.1".to_owned()),
             ..Settings::default()
         };
-        settings.accounts.push(Account {
+        settings.accounts.push(Entry {
             kind: "offline".to_owned(),
             name: "Steve".to_owned(),
+            uuid: None,
         });
-        settings.select_account("Steve");
+        settings.account = Some("Steve".to_owned());
 
         settings.save(dir.path()).unwrap();
 
@@ -283,18 +321,18 @@ mod tests {
         settings.add_offline_account("Steve").unwrap();
         settings.add_offline_account("Steve").unwrap();
 
-        assert_eq!(settings.accounts(), ["Alex", "Steve"]);
-        assert_eq!(settings.account(), Some("Steve"));
-        assert_eq!(settings.session().unwrap().unwrap().player_name, "Steve");
+        let name = |settings: &Settings| settings.account().unwrap().name;
+        assert_eq!(settings.accounts().len(), 2);
+        assert_eq!(name(&settings), "Steve");
 
-        settings.remove_account("Steve");
-        assert_eq!(settings.account(), Some("Alex"));
+        settings.remove_account(&settings.account().unwrap());
+        assert_eq!(name(&settings), "Alex");
     }
 
     /// Run with `cargo test --release`.
     #[cfg(not(debug_assertions))]
     #[test]
-    fn release_builds_have_no_offline_account() {
+    fn release_builds_have_no_offline_or_ely_account() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(FILE), WITH_OFFLINE_ACCOUNT).unwrap();
 
@@ -303,7 +341,6 @@ mod tests {
         assert_eq!(warning, None);
         assert!(settings.accounts().is_empty());
         assert_eq!(settings.account(), None);
-        assert_eq!(settings.session().unwrap(), None);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use better_legacy_core::{
-    GameWindow, HttpFetcher, LocalVersion, LocalVersions, ManifestVersion, Settings, VersionId,
-    VersionManifest,
+    Account, GameWindow, HttpFetcher, LocalVersion, LocalVersions, ManifestVersion, Settings,
+    VersionId, VersionManifest,
 };
 use eframe::egui;
 use tokio::sync::oneshot;
@@ -29,6 +29,39 @@ pub enum Dialog {
     Failed(Problem),
     Crashed(Exit),
     ConfirmDelete(VersionId),
+}
+
+/// The Ely.by sign-in form. The password is wiped when it is dropped.
+#[cfg(debug_assertions)]
+pub struct ElyForm {
+    pub username: String,
+    pub password: String,
+    pub code: String,
+    pub needs_code: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+#[cfg(debug_assertions)]
+impl Default for ElyForm {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            // Room enough that typing does not leave copies behind.
+            password: String::with_capacity(512),
+            code: String::new(),
+            needs_code: false,
+            busy: false,
+            error: None,
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for ElyForm {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
 }
 
 /// The form for adding an offline account.
@@ -57,7 +90,11 @@ pub struct App {
     pub draft: Draft,
     pub form_error: Option<&'static str>,
     pub version_row: Option<String>,
-    pub account_row: Option<String>,
+    pub account_row: Option<Account>,
+    #[cfg(debug_assertions)]
+    pub ely_form: Option<ElyForm>,
+    /// Said by the last launch, shown while the game runs.
+    pub notice: Option<String>,
     #[cfg(debug_assertions)]
     pub new_account: Option<NewAccount>,
     pub dialog: Option<Dialog>,
@@ -97,6 +134,9 @@ impl App {
             form_error: None,
             version_row: None,
             account_row: None,
+            #[cfg(debug_assertions)]
+            ely_form: None,
+            notice: None,
             #[cfg(debug_assertions)]
             new_account: None,
             dialog: None,
@@ -152,6 +192,28 @@ impl App {
                         self.draft.game_dir = folder.display().to_string();
                     }
                 }
+                Event::Player { account, notice } => {
+                    self.notice = notice;
+                    // Ely.by lets players change their name.
+                    #[cfg(debug_assertions)]
+                    if self
+                        .settings
+                        .accounts()
+                        .iter()
+                        .any(|a| a.is_same(&account) && *a != account)
+                    {
+                        let selected = self.settings.account();
+                        self.settings.add(account);
+                        if let Some(selected) = selected {
+                            self.settings.select_account(&selected);
+                        }
+                        self.save();
+                    }
+                    #[cfg(not(debug_assertions))]
+                    let _ = account;
+                }
+                #[cfg(debug_assertions)]
+                Event::SignedIn(result) => self.signed_in(result),
                 Event::SaveFailed(problem) => self.dialog = Some(Dialog::Failed(problem)),
             }
         }
@@ -191,6 +253,7 @@ impl App {
         #[cfg(debug_assertions)]
         {
             self.new_account = None;
+            self.ely_form = None;
         }
         self.screen = screen;
     }
@@ -208,14 +271,12 @@ impl App {
         let launch = match purpose {
             Purpose::Install => None,
             Purpose::Play => {
-                let session = match self.settings.session() {
-                    Ok(Some(session)) => session,
-                    Ok(None) => return,
-                    Err(error) => return self.fail("Could not use this account", &error),
+                let Some(account) = self.settings.account() else {
+                    return;
                 };
                 let preferences = &self.settings.preferences;
                 Some(Launch {
-                    session,
+                    account,
                     game_dir: self.settings.game_dir(&self.data_dir),
                     memory: preferences.memory,
                     window: GameWindow {
@@ -226,6 +287,7 @@ impl App {
                 })
             }
         };
+        self.notice = None;
         let Some(job) = self.jobs.begin(purpose, id) else {
             return;
         };
@@ -265,6 +327,34 @@ impl App {
             self.checking = true;
             self.worker.load_manifest(false);
             self.worker.scan();
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn signed_in(&mut self, result: Result<Account, crate::worker::SignInError>) {
+        match result {
+            // Added even if the form was left: the token is saved already.
+            Ok(account) => {
+                self.settings.add(account.clone());
+                self.account_row = Some(account);
+                self.save();
+                if self.ely_form.is_some() {
+                    self.show(Screen::Accounts);
+                }
+            }
+            Err(error) => {
+                if let Some(form) = &mut self.ely_form {
+                    form.busy = false;
+                    // The password stays for the one retry that adds the code.
+                    if error.two_factor && !form.needs_code {
+                        form.needs_code = true;
+                    } else {
+                        zeroize::Zeroize::zeroize(&mut form.password);
+                    }
+                    form.code.clear();
+                    form.error = Some(error.message);
+                }
+            }
         }
     }
 
@@ -320,8 +410,17 @@ fn open_folder(folder: &Path) -> io::Result<()> {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive();
+        // The undo history of the password field holds copies of what was
+        // typed, so it goes when the field is wiped or closed.
+        #[cfg(debug_assertions)]
+        if (self.ely_form.as_ref()).is_none_or(|form| form.password.is_empty()) {
+            let id = egui::Id::unique(screens::PASSWORD_ID);
+            ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = ctx;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

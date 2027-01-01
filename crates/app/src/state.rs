@@ -203,7 +203,9 @@ pub fn play_button(
             button("Install", ready, Action::Install)
         };
     }
-    let label = if installed {
+    let label = if !has_account {
+        "Add account"
+    } else if installed {
         "Play"
     } else {
         "Install and play"
@@ -213,7 +215,8 @@ pub fn play_button(
     } else {
         Action::AddAccount
     };
-    button(label, ready, action)
+    // Adding an account needs no version and conflicts with no other work.
+    button(label, ready || action == Action::AddAccount, action)
 }
 
 #[cfg(test)]
@@ -341,7 +344,7 @@ mod tests {
         assert_eq!(button(true, true, true), ("Play", true, Action::Play));
         assert_eq!(
             button(true, false, true),
-            ("Play", true, Action::AddAccount)
+            ("Add account", true, Action::AddAccount)
         );
         // Release builds install but cannot play.
         assert_eq!(
@@ -349,6 +352,8 @@ mod tests {
             ("Install", true, Action::Install)
         );
         assert_eq!(button(true, false, false), ("Play", false, Action::Play));
+        // Without a version list, an account can still be added.
+        assert!(play_button(false, false, true, false).enabled);
         // Busy.
         assert!(!play_button(true, true, true, false).enabled);
     }

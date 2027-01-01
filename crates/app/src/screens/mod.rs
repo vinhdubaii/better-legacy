@@ -16,6 +16,10 @@ use crate::app::{App, CAN_LOG_IN};
 use crate::state::Screen;
 use crate::theme;
 
+/// The password field of the Ely.by form.
+#[cfg(debug_assertions)]
+pub const PASSWORD_ID: &str = "ely password";
+
 /// Release builds have one more line: the note about signing in.
 const MAIN: Vec2 = vec2(284.0, if CAN_LOG_IN { 232.0 } else { 252.0 });
 const PREFERENCES: Vec2 = vec2(600.0, 340.0);

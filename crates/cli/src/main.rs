@@ -5,13 +5,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+// Only signing in needs it, and dependencies cannot depend on the profile.
+#[cfg(not(debug_assertions))]
+use rpassword as _;
+
 use anyhow::{Context, Result};
 use better_legacy_core::{
     APP_NAME, DownloadOptions, HttpFetcher, Installer, JavaInstall, LaunchCommand, LaunchOptions,
-    MetadataStore, Platform, Progress, Session, Summary, VersionId, VersionInfo, VersionManifest,
-    VersionType, check_java, default_data_dir, prepare, run,
+    MetadataStore, Platform, Player, Progress, Session, Summary, VersionId, VersionInfo,
+    VersionManifest, VersionType, check_java, default_data_dir, prepare, run,
 };
+#[cfg(debug_assertions)]
+use better_legacy_core::{Account, AccountKind, Accounts, Error, Settings};
 use clap::{Parser, Subcommand};
+#[cfg(debug_assertions)]
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(name = "better-legacy-cli", version, about = APP_NAME)]
@@ -52,6 +60,21 @@ enum Command {
     },
     /// Get a version ready and start the game
     Launch(LaunchArgs),
+    /// Sign in. The password is asked for, never passed as an argument
+    #[cfg(debug_assertions)]
+    Login {
+        #[arg(value_parser = ["ely"])]
+        service: String,
+    },
+    /// Remove an account and its saved sign-in
+    #[cfg(debug_assertions)]
+    Logout {
+        /// Needed only if there is more than one Ely.by account
+        name: Option<String>,
+    },
+    /// List the accounts
+    #[cfg(debug_assertions)]
+    Accounts,
 }
 
 #[derive(clap::Args)]
@@ -59,8 +82,12 @@ struct LaunchArgs {
     /// A version ID, or "latest" for the latest release
     id: String,
     /// Player name: 1 to 16 letters, digits or underscores
-    #[arg(long)]
-    username: String,
+    #[arg(long, required_unless_present = "account")]
+    username: Option<String>,
+    /// Play with a saved account, see `accounts`
+    #[cfg(debug_assertions)]
+    #[arg(long, conflicts_with = "username")]
+    account: Option<String>,
     /// Largest Java heap, in MiB [default: the version's own setting]
     #[arg(long, value_parser = clap::value_parser!(u32).range(512..))]
     memory: Option<u32>,
@@ -78,6 +105,11 @@ async fn main() -> Result<()> {
     let data_dir = cli.data_dir.or_else(default_data_dir);
     let data_dir = data_dir.context("no data directory, pass --data-dir")?;
     let fetcher = HttpFetcher::new()?;
+    // These need no version list.
+    #[cfg(debug_assertions)]
+    if manage_accounts(&cli.command, &data_dir, &fetcher).await? {
+        return Ok(());
+    }
     let store = MetadataStore::new(&data_dir, fetcher.clone());
 
     let fetched = store.manifest().await?;
@@ -106,13 +138,82 @@ async fn main() -> Result<()> {
         }
         Command::Launch(args) => {
             // Fails before the downloads if this build cannot start the game.
-            let session = session(&args.username, args.dry_run)?;
+            let player = who(&args, &data_dir, &fetcher).await?;
             let id = VersionId::new(resolve_id(&manifest, &args.id))?;
             let info = store.version(&manifest, id.as_str()).await?;
-            launch(fetcher, &data_dir, &id, &info, session, args).await?;
+            launch(fetcher, &data_dir, &id, &info, player, args).await?;
         }
+        #[cfg(debug_assertions)]
+        Command::Login { .. } | Command::Logout { .. } | Command::Accounts => {}
     }
     Ok(())
+}
+
+/// Whether `command` was about accounts, and so is done.
+#[cfg(debug_assertions)]
+async fn manage_accounts(
+    command: &Command,
+    data_dir: &Path,
+    fetcher: &HttpFetcher,
+) -> Result<bool> {
+    let (mut settings, warning) = Settings::load(data_dir);
+    let accounts = Accounts::new(data_dir, fetcher.clone());
+    match command {
+        Command::Accounts => {
+            for account in settings.accounts() {
+                let mark = if settings.account().as_ref() == Some(&account) {
+                    "*"
+                } else {
+                    " "
+                };
+                println!("{mark} {} ({})", account.name, account.kind.label());
+            }
+        }
+        Command::Login { .. } => {
+            eprint!("Ely.by username or e-mail: ");
+            let mut username = String::new();
+            io::stdin().read_line(&mut username)?;
+            let username = username.trim();
+            let password = Zeroizing::new(rpassword::prompt_password("Password: ")?);
+            let first = accounts.sign_in(username, password.clone(), None).await;
+            let account = match first {
+                Err(Error::TwoFactorRequired) => {
+                    let code = rpassword::prompt_password("Two factor code: ")?;
+                    accounts
+                        .sign_in(username, password, Some(code.trim()))
+                        .await?
+                }
+                other => other?,
+            };
+            eprintln!("Signed in as {}", account.name);
+            settings.add(account);
+            settings.save(data_dir)?;
+        }
+        Command::Logout { name } => {
+            let account = match name {
+                Some(name) => find(&settings, name)?,
+                None => {
+                    let mut ely = settings.accounts();
+                    ely.retain(|account| account.kind == AccountKind::Ely);
+                    anyhow::ensure!(
+                        ely.len() == 1,
+                        "there are {} Ely.by accounts, pass a name (see `accounts`)",
+                        ely.len()
+                    );
+                    ely.remove(0)
+                }
+            };
+            settings.remove_account(&account);
+            accounts.remove(&account).await?;
+            settings.save(data_dir)?;
+            eprintln!("Removed {} ({})", account.name, account.kind.label());
+        }
+        _ => return Ok(false),
+    }
+    if let Some(warning) = warning {
+        eprintln!("warning: {warning}");
+    }
+    Ok(true)
 }
 
 fn resolve_id<'a>(manifest: &'a VersionManifest, id: &'a str) -> &'a str {
@@ -170,23 +271,59 @@ async fn java(fetcher: HttpFetcher, data_dir: &Path, info: &VersionInfo) -> Resu
     Ok(())
 }
 
-/// Debug builds use a stand-in until accounts are supported.
+/// The account called `name`. A real sign-in wins over a stand-in of the same
+/// name.
 #[cfg(debug_assertions)]
-fn session(username: &str, _dry_run: bool) -> Result<Session> {
-    let session = Session::development(username)?;
-    eprintln!("warning: development build: offline placeholder session, not an account login");
-    Ok(session)
+fn find(settings: &Settings, name: &str) -> Result<Account> {
+    let mut found = settings.accounts();
+    found.retain(|account| account.name.eq_ignore_ascii_case(name));
+    found.sort_by_key(|account| account.kind != AccountKind::Ely);
+    found
+        .into_iter()
+        .next()
+        .context("no such account, see `accounts`")
+}
+
+/// A saved account, or the offline placeholder of a name.
+#[cfg(debug_assertions)]
+async fn who(args: &LaunchArgs, data_dir: &Path, fetcher: &HttpFetcher) -> Result<Player> {
+    let Some(name) = &args.account else {
+        let username = args.username.as_deref().context("pass --username")?;
+        eprintln!("warning: development build: offline placeholder session, not an account login");
+        return Ok(Player {
+            session: Session::development(username)?,
+            jvm_arguments: Vec::new(),
+            notice: None,
+        });
+    };
+    let (mut settings, _) = Settings::load(data_dir);
+    let mut account = find(&settings, name)?;
+    let player = better_legacy_core::player(data_dir, fetcher.clone(), &account).await?;
+    if account.name != player.session.player_name {
+        account.name.clone_from(&player.session.player_name);
+        settings.add(account);
+        settings.save(data_dir)?;
+    }
+    if let Some(notice) = &player.notice {
+        eprintln!("warning: {notice}");
+    }
+    Ok(player)
 }
 
 /// Release builds cannot log in yet, so they can only show the command.
 #[cfg(not(debug_assertions))]
-fn session(username: &str, dry_run: bool) -> Result<Session> {
+async fn who(args: &LaunchArgs, _: &Path, _: &HttpFetcher) -> Result<Player> {
     anyhow::ensure!(
-        dry_run,
+        args.dry_run,
         "account login is not available yet, so this build cannot start the game \
          (--dry-run still works)"
     );
-    Ok(Session::preview(username)?)
+    let username = args.username.as_deref().context("pass --username")?;
+    Ok(Player {
+        session: Session::preview(username)?,
+        jvm_arguments: Vec::new(),
+        notice: None,
+    })
 }
 
 async fn launch(
@@ -194,7 +331,7 @@ async fn launch(
     data_dir: &Path,
     id: &VersionId,
     info: &VersionInfo,
-    session: Session,
+    player: Player,
     args: LaunchArgs,
 ) -> Result<()> {
     let platform = Platform::target();
@@ -215,14 +352,14 @@ async fn launch(
         game_dir: args.game_dir.unwrap_or_else(|| data_dir.join("game")),
         java: java.runtime.java,
         memory: args.memory,
-        jvm_arguments: Vec::new(),
+        jvm_arguments: player.jvm_arguments,
         window: None,
     };
     // A command that is only shown never holds the token.
     let session = if args.dry_run {
-        session.redacted()
+        player.session.redacted()
     } else {
-        session
+        player.session
     };
     let command = prepare(id, info, &platform, &session, &options)?;
     if args.dry_run {

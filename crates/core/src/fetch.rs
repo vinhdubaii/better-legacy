@@ -55,18 +55,30 @@ const GET_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct HttpFetcher {
     client: reqwest::Client,
+    /// For sign-in requests. It follows no redirect, which could send a
+    /// password to another server.
+    #[cfg(debug_assertions)]
+    auth: reqwest::Client,
 }
 
 impl HttpFetcher {
     pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("better-legacy/", env!("CARGO_PKG_VERSION")))
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(IDLE_TIMEOUT)
-            .build()
-            .map_err(Error::HttpClient)?;
-        Ok(Self { client })
+        let builder = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("better-legacy/", env!("CARGO_PKG_VERSION")))
+                .https_only(true)
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(IDLE_TIMEOUT)
+        };
+        Ok(Self {
+            client: builder().build().map_err(Error::HttpClient)?,
+            #[cfg(debug_assertions)]
+            auth: builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(Error::HttpClient)?,
+        })
     }
 }
 
@@ -75,6 +87,27 @@ impl Fetch for HttpFetcher {
         let request = self.client.get(url).timeout(GET_TIMEOUT);
         let response = request.send().await?.error_for_status()?;
         Ok(response.bytes().await?.to_vec())
+    }
+}
+
+#[cfg(debug_assertions)]
+impl crate::ely::AuthNetwork for HttpFetcher {
+    async fn post(
+        &self,
+        url: &str,
+        json: zeroize::Zeroizing<Vec<u8>>,
+    ) -> std::result::Result<crate::ely::HttpAnswer, BoxError> {
+        let request = self
+            .auth
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            // The buffer, which may hold a password, is wiped once sent.
+            .body(reqwest::Body::from(bytes::Bytes::from_owner(json)));
+        let response = request.send().await?;
+        Ok(crate::ely::HttpAnswer {
+            status: response.status().as_u16(),
+            body: response.bytes().await?.to_vec(),
+        })
     }
 }
 

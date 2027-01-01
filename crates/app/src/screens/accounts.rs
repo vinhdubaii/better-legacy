@@ -7,24 +7,19 @@ use crate::icons::{self, Icon};
 use crate::state::Screen;
 
 pub fn list(app: &mut App, ui: &mut Ui) {
-    let accounts: Vec<String> = app
-        .settings
-        .accounts()
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
+    let accounts = app.settings.accounts();
     super::list_box(ui, 34.0, |ui| {
-        for name in &accounts {
-            let selected = app.account_row.as_ref() == Some(name);
-            if super::row(ui, selected, name, "offline").clicked() {
-                app.account_row = Some(name.clone());
+        for account in &accounts {
+            let selected = app.account_row.as_ref() == Some(account);
+            if super::row(ui, selected, &account.name, account.kind.label()).clicked() {
+                app.account_row = Some(account.clone());
             }
         }
     });
     let selected = app
         .account_row
         .clone()
-        .filter(|name| accounts.contains(name));
+        .filter(|account| accounts.contains(account));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let size = vec2(ui.available_width() / 3.0, 30.0);
@@ -33,9 +28,11 @@ pub fn list(app: &mut App, ui: &mut Ui) {
         }
         let can_remove = app.idle() && selected.is_some();
         if icons::button(ui, size, Icon::Trash, "Remove account", can_remove).clicked()
-            && let Some(name) = &selected
+            && let Some(account) = &selected
         {
-            app.settings.remove_account(name);
+            app.settings.remove_account(account);
+            #[cfg(debug_assertions)]
+            app.worker.sign_out(account.clone());
             app.account_row = None;
             app.save();
         }
@@ -74,7 +71,18 @@ pub fn add(app: &mut App, ui: &mut Ui) {
     ui.add_space(6.0);
     let option = vec2(ui.available_width(), 40.0);
     #[cfg(debug_assertions)]
-    offline(app, ui, option);
+    {
+        // The Ely.by form takes the place of the choices.
+        if app.ely_form.is_some() {
+            ely(app, ui);
+            return;
+        }
+        if icons::labelled(ui, option, Icon::Person, "Ely.by", true).clicked() {
+            app.new_account = None;
+            app.ely_form = Some(Default::default());
+        }
+        offline(app, ui, option);
+    }
     if !CAN_LOG_IN {
         ui.label(
             "Account sign-in is not available yet. You can still download versions from the \
@@ -117,11 +125,76 @@ fn offline(app: &mut App, ui: &mut Ui, option: eframe::egui::Vec2) {
     if add {
         match app.settings.add_offline_account(form.name.trim()) {
             Ok(()) => {
-                app.account_row = app.settings.account().map(str::to_owned);
+                app.account_row = app.settings.account();
                 app.save();
                 app.show(Screen::Accounts);
             }
             Err(_) => form.error = Some("Use 1 to 16 letters, digits or underscores.".to_owned()),
         }
     }
+}
+
+/// Development builds only, like the offline account.
+#[cfg(debug_assertions)]
+fn ely(app: &mut App, ui: &mut Ui) {
+    use eframe::egui::text_edit::TextEditState;
+    use eframe::egui::{Button, Id, Key, RichText, Spinner, TextEdit};
+    use zeroize::Zeroizing;
+
+    use crate::theme;
+
+    let Some(form) = &mut app.ely_form else {
+        return;
+    };
+    let password_id = Id::unique(super::PASSWORD_ID);
+    let width = ui.available_width() - 16.0;
+    let mut submit = false;
+    ui.label("Sign in with Ely.by");
+    ui.add_enabled_ui(!form.busy, |ui| {
+        let mut field = |ui: &mut Ui, edit: TextEdit<'_>| {
+            let response = ui.add(edit.desired_width(width));
+            submit |= response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+        };
+        let username = TextEdit::singleline(&mut form.username).hint_text("Username or e-mail");
+        field(ui, username.char_limit(254));
+        let password = TextEdit::singleline(&mut form.password)
+            .id(password_id)
+            .password(true)
+            .hint_text("Password")
+            .char_limit(128);
+        field(ui, password);
+        if form.needs_code {
+            let code = TextEdit::singleline(&mut form.code).hint_text("Two factor code");
+            field(ui, code.char_limit(6));
+        }
+        let size = vec2(96.0, 24.0);
+        submit |= ui.add(Button::new("Sign in").min_size(size)).clicked();
+    });
+    if form.busy {
+        ui.add(Spinner::new());
+    }
+    if let Some(error) = &form.error {
+        ui.label(RichText::new(error).small().color(theme::ERROR_TEXT));
+    }
+    if !submit || form.busy {
+        return;
+    }
+    let username = form.username.trim().to_owned();
+    let code = form.needs_code.then(|| form.code.trim().to_owned());
+    if username.is_empty() || form.password.is_empty() {
+        form.error = Some("Enter your username and password.".to_owned());
+        return;
+    }
+    // Caught here, so that a typo does not wipe the password.
+    let six_digits = |code: &String| code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
+    if code.as_ref().is_some_and(|code| !six_digits(code)) {
+        form.error = Some("The two factor code is 6 digits.".to_owned());
+        return;
+    }
+    let password = Zeroizing::new(form.password.clone());
+    form.busy = true;
+    form.error = None;
+    // The undo history of the field holds copies of the password.
+    ui.data_mut(|data| data.remove::<TextEditState>(password_id));
+    app.worker.sign_in(username, password, code);
 }

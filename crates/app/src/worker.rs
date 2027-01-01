@@ -9,9 +9,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use better_legacy_core::{
-    DownloadOptions, GameLog, GameWindow, HttpFetcher, Installer, LaunchCommand, LaunchOptions,
-    LocalVersions, MetadataStore, Platform, Result, Session, Settings, Stage, Update, VersionId,
-    VersionManifest, delete_version, install_version, local_versions, prepare, start,
+    Account, DownloadOptions, GameLog, GameWindow, HttpFetcher, Installer, LaunchCommand,
+    LaunchOptions, LocalVersions, MetadataStore, Platform, Result, Settings, Stage, Update,
+    VersionId, VersionManifest, delete_version, install_version, local_versions, player, prepare,
+    start,
 };
 use eframe::egui;
 use tokio::runtime::Runtime;
@@ -40,6 +41,19 @@ pub enum Event {
     Deleted(Option<Problem>),
     FolderPicked(Option<PathBuf>),
     SaveFailed(Problem),
+    /// The account of a launch was checked.
+    Player {
+        account: Account,
+        notice: Option<String>,
+    },
+    #[cfg(debug_assertions)]
+    SignedIn(std::result::Result<Account, SignInError>),
+}
+
+#[cfg(debug_assertions)]
+pub struct SignInError {
+    pub two_factor: bool,
+    pub message: String,
 }
 
 /// Sends events to the window and wakes it.
@@ -67,7 +81,7 @@ pub struct Request {
 }
 
 pub struct Launch {
-    pub session: Session,
+    pub account: Account,
     pub game_dir: PathBuf,
     pub memory: Option<u32>,
     pub window: GameWindow,
@@ -205,6 +219,51 @@ impl Worker {
         });
     }
 
+    #[cfg(debug_assertions)]
+    pub fn sign_in(
+        &self,
+        username: String,
+        password: zeroize::Zeroizing<String>,
+        code: Option<String>,
+    ) {
+        let accounts = better_legacy_core::Accounts::new(&self.data_dir, self.fetcher.clone());
+        let outbox = self.outbox.clone();
+        self.spawn(async move {
+            let result = accounts.sign_in(&username, password, code.as_deref()).await;
+            let result = result.map_err(|error| {
+                use better_legacy_core::Error;
+                let two_factor = matches!(error, Error::TwoFactorRequired);
+                let message = if two_factor {
+                    "Enter the two factor code of this account.".to_owned()
+                } else if code.is_some() && matches!(error, Error::ElyRefused(_)) {
+                    // A wrong code is answered like a wrong password.
+                    let message = Problem::new("", &error).message;
+                    format!("{message} Check the two factor code too.")
+                } else {
+                    Problem::new("", &error).message
+                };
+                SignInError {
+                    two_factor,
+                    message,
+                }
+            });
+            outbox.send(Event::SignedIn(result));
+        });
+    }
+
+    /// Deletes the saved sign-in of a removed account.
+    #[cfg(debug_assertions)]
+    pub fn sign_out(&self, account: Account) {
+        let accounts = better_legacy_core::Accounts::new(&self.data_dir, self.fetcher.clone());
+        let outbox = self.outbox.clone();
+        self.spawn(async move {
+            if let Err(error) = accounts.remove(&account).await {
+                let problem = Problem::new("Could not delete the saved sign-in", &error);
+                outbox.send(Event::SaveFailed(problem));
+            }
+        });
+    }
+
     pub fn save(&self, settings: &Settings) {
         self.saver.save(settings.clone());
     }
@@ -238,6 +297,21 @@ async fn get_ready(
     request: Request,
     outbox: Outbox,
 ) -> Result<Option<(LaunchCommand, String)>> {
+    // Before any download, so that having to sign in again is said at once.
+    let player = match &request.launch {
+        Some(launch) => {
+            outbox.send(Event::Job(job, JobEvent::Stage(Stage::Account)));
+            let player = player(&data_dir, fetcher.clone(), &launch.account).await?;
+            let mut account = launch.account.clone();
+            account.name.clone_from(&player.session.player_name);
+            outbox.send(Event::Player {
+                account,
+                notice: player.notice.clone(),
+            });
+            Some(player)
+        }
+        None => None,
+    };
     let store = MetadataStore::new(&data_dir, fetcher.clone());
     let options = DownloadOptions {
         force: request.force,
@@ -276,7 +350,7 @@ async fn get_ready(
     )
     .await?;
 
-    let Some(launch) = request.launch else {
+    let (Some(launch), Some(player)) = (request.launch, player) else {
         return Ok(None);
     };
     report(JobEvent::Stage(Stage::Starting));
@@ -285,13 +359,13 @@ async fn get_ready(
         game_dir: launch.game_dir,
         java: ready.java.javaw,
         memory: launch.memory,
-        jvm_arguments: Vec::new(),
+        jvm_arguments: player.jvm_arguments,
         window: Some(launch.window),
     };
     let id = request.id;
     blocking(move || {
-        let command = prepare(&id, &ready.info, &platform, &launch.session, &options)?;
-        Ok(Some((command, launch.session.access_token)))
+        let command = prepare(&id, &ready.info, &platform, &player.session, &options)?;
+        Ok(Some((command, player.session.access_token)))
     })
     .await
 }

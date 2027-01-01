@@ -6,6 +6,27 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The message is the one Ely.by sent, meant for the player.
+    #[cfg(debug_assertions)]
+    #[error("Ely.by: {0}")]
+    ElyRefused(String),
+
+    #[cfg(debug_assertions)]
+    #[error("Ely.by asks for the two factor code of this account")]
+    TwoFactorRequired,
+
+    #[cfg(debug_assertions)]
+    #[error("could not reach Ely.by")]
+    ElyUnreachable(#[source] BoxError),
+
+    #[cfg(debug_assertions)]
+    #[error("the Ely.by sign-in of {0} is no longer valid, sign in again")]
+    SignInAgain(String),
+
+    #[cfg(debug_assertions)]
+    #[error("SHA-256 mismatch for authlib-injector: expected {expected}, got {actual}")]
+    InjectorMismatch { expected: String, actual: String },
+
     #[error("failed to set up the HTTP client")]
     HttpClient(#[source] reqwest::Error),
 

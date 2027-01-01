@@ -62,6 +62,21 @@ impl Session {
         Self::placeholder(name, offline_uuid(name))
     }
 
+    /// A session of an Ely.by account.
+    #[cfg(debug_assertions)]
+    pub(crate) fn ely(name: String, uuid: String, access_token: String) -> Self {
+        Self {
+            player_name: name,
+            uuid,
+            access_token,
+            // What authlib-injector and other launchers use: the game no longer
+            // has a type of its own for such accounts.
+            user_type: "msa".to_owned(),
+            xuid: "0".to_owned(),
+            client_id: "0".to_owned(),
+        }
+    }
+
     fn placeholder(name: &str, uuid: String) -> Result<Self> {
         let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_';
         if name.is_empty() || name.len() > 16 || !name.chars().all(allowed) {

@@ -1,6 +1,6 @@
 //! The main panel: account, version and the large button.
 
-use better_legacy_core::visible_versions;
+use better_legacy_core::{Account, visible_versions};
 use eframe::egui::{
     self, Align2, Button, Checkbox, ComboBox, FontId, OpenUrl, Popup, RichText, Role, Sense,
     TextStyle, Ui, WidgetInfo, vec2,
@@ -36,30 +36,32 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 }
 
 fn account_box(app: &mut App, ui: &mut Ui, width: f32) {
-    let current = app.settings.account().map(str::to_owned);
+    let current = app.settings.account();
+    let text = |account: &Account| format!("{} ({})", account.name, account.kind.label());
+    let selected_text = current.as_ref().map_or(NO_ACCOUNT.to_owned(), text);
     let mut chosen = None;
     let mut manage = false;
     ui.add_enabled_ui(app.idle(), |ui| {
         ComboBox::from_id_salt("account")
             .width(width)
             .truncate()
-            .selected_text(current.as_deref().unwrap_or(NO_ACCOUNT))
+            .selected_text(selected_text)
             .show_ui(ui, |ui| {
                 let accounts = app.settings.accounts();
                 if accounts.is_empty() {
                     let _ = ui.selectable_label(true, NO_ACCOUNT);
                 }
-                for name in accounts {
-                    let selected = current.as_deref() == Some(name);
-                    if ui.selectable_label(selected, name).clicked() {
-                        chosen = Some(name.to_owned());
+                for account in accounts {
+                    let selected = current.as_ref() == Some(&account);
+                    if ui.selectable_label(selected, text(&account)).clicked() {
+                        chosen = Some(account);
                     }
                 }
                 manage = manage_accounts_row(ui);
             });
     });
-    if let Some(name) = chosen {
-        app.settings.select_account(&name);
+    if let Some(account) = chosen {
+        app.settings.select_account(&account);
         app.save();
     }
     if manage {
@@ -146,14 +148,15 @@ fn large_button(app: &mut App, ui: &mut Ui, width: f32) {
             ui.add_sized([width, 46.0], Button::new(text)).clicked()
         })
         .inner;
-    let Some(id) = id.filter(|_| clicked) else {
+    if !clicked {
         return;
-    };
+    }
     let force = app.force_update;
-    match button.action {
-        Action::Play => app.start(Purpose::Play, &id, force),
-        Action::Install => app.start(Purpose::Install, &id, force),
-        Action::AddAccount => app.show(Screen::AddAccount),
+    match (button.action, id) {
+        (Action::AddAccount, _) => app.show(Screen::AddAccount),
+        (Action::Play, Some(id)) => app.start(Purpose::Play, &id, force),
+        (Action::Install, Some(id)) => app.start(Purpose::Install, &id, force),
+        (_, None) => {}
     }
 }
 

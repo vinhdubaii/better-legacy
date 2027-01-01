@@ -17,11 +17,15 @@ pub fn status(app: &mut App, ui: &mut Ui, window: Rect) {
     let activity = app.jobs.activity().clone();
     let message = match &activity {
         Activity::Working { .. } => None,
-        Activity::Running { version, .. } => Some(format!("Minecraft {version} is running.")),
+        Activity::Running { version, .. } => Some(match &app.notice {
+            Some(notice) => notice.clone(),
+            None => format!("Minecraft {version} is running."),
+        }),
         Activity::Idle => idle_message(app),
     };
     let height = match (&activity, &message) {
         (Activity::Working { .. }, _) => 84.0,
+        (Activity::Running { .. }, Some(_)) if app.notice.is_some() => 48.0,
         (_, Some(_)) => 34.0,
         _ => return,
     };
@@ -105,6 +109,7 @@ fn idle_message(app: &App) -> Option<String> {
 
 fn stage_text(purpose: Purpose, stage: Stage, version: &str) -> String {
     let step = match stage {
+        Stage::Account => "Checking the account",
         Stage::Metadata => "Getting version information",
         Stage::GameFiles => "Checking and downloading game files",
         Stage::Java => "Checking and downloading Java",
