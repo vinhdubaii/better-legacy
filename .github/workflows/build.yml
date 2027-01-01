@@ -19,12 +19,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Checks what only release builds promise, such as no offline account.
+      - run: cargo test --release -p better-legacy-core
       - run: cargo build --release
 
       - uses: actions/upload-artifact@v7
         with:
           name: better-legacy-windows
-          path: target/release/better-legacy.exe
+          path: |
+            target/release/better-legacy.exe
+            target/release/better-legacy-cli.exe
           if-no-files-found: error
 
       # For testing only: this build has the offline placeholder session, which
@@ -34,5 +38,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: better-legacy-windows-dev
-          path: target/debug/better-legacy.exe
+          path: |
+            target/debug/better-legacy.exe
+            target/debug/better-legacy-cli.exe
           if-no-files-found: error
