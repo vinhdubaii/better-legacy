@@ -71,8 +71,13 @@ pub(crate) struct FileTask {
     pub path: PathBuf,
     /// Lowercase.
     pub sha1: String,
-    pub size: u64,
+    /// `None` if not known in advance. The SHA1 is checked either way.
+    pub size: Option<u64>,
 }
+
+/// The most a file of unknown size may be, so that a wrong response cannot fill
+/// the disk.
+const MAX_UNSIZED: u64 = 256 * 1024 * 1024;
 
 type Callback = Box<dyn Fn(Progress) + Send + Sync>;
 
@@ -145,13 +150,15 @@ async fn ensure<F: FetchStream>(
     if !options.force {
         match existing(task).await {
             Existing::Valid => {
+                // Files of unknown size are left out of the byte counts.
+                let size = task.size.unwrap_or(0);
                 tracker.update(|progress| {
                     progress.files_done += 1;
-                    progress.bytes_done = progress.bytes_done.saturating_add(task.size);
+                    progress.bytes_done = progress.bytes_done.saturating_add(size);
                 });
                 return Ok(Summary {
                     files_skipped: 1,
-                    bytes_skipped: task.size,
+                    bytes_skipped: size,
                     ..Summary::default()
                 });
             }
@@ -167,9 +174,11 @@ async fn ensure<F: FetchStream>(
         let Err(error) = attempt_download(fetcher, task, tracker, &mut received).await else {
             break;
         };
-        tracker.update(|progress| {
-            progress.bytes_done = progress.bytes_done.saturating_sub(received);
-        });
+        if task.size.is_some() {
+            tracker.update(|progress| {
+                progress.bytes_done = progress.bytes_done.saturating_sub(received);
+            });
+        }
         if attempt >= options.retries || !worth_retrying(&error) {
             return Err(error);
         }
@@ -181,7 +190,7 @@ async fn ensure<F: FetchStream>(
     tracker.update(|progress| progress.files_done += 1);
     Ok(Summary {
         files_downloaded: 1,
-        bytes_downloaded: task.size,
+        bytes_downloaded: task.size.unwrap_or(0),
         ..Summary::default()
     })
 }
@@ -208,9 +217,10 @@ async fn attempt_download<F: FetchStream>(
         url: task.url.clone(),
         source,
     };
+    let limit = task.size.unwrap_or(MAX_UNSIZED);
     let size_mismatch = |actual| Error::SizeMismatch {
         url: task.url.clone(),
-        expected: task.size,
+        expected: limit,
         actual,
     };
 
@@ -224,18 +234,20 @@ async fn attempt_download<F: FetchStream>(
     while let Some(chunk) = body.next_chunk().await.map_err(network)? {
         let length = chunk.len() as u64;
         // Stop early, so a wrong response cannot fill the disk.
-        if *received + length > task.size {
+        if *received + length > limit {
             return Err(size_mismatch(*received + length));
         }
         file.write_all(&chunk).map_err(io_error(&task.path))?;
         hasher.update(&chunk);
         *received += length;
-        tracker.update(|progress| {
-            progress.bytes_done = progress.bytes_done.saturating_add(length);
-        });
+        if task.size.is_some() {
+            tracker.update(|progress| {
+                progress.bytes_done = progress.bytes_done.saturating_add(length);
+            });
+        }
     }
 
-    if *received != task.size {
+    if task.size.is_some_and(|size| *received != size) {
         return Err(size_mismatch(*received));
     }
     let actual = hex(&hasher.finalize());

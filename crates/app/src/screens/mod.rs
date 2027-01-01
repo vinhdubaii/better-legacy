@@ -6,7 +6,7 @@ mod overlays;
 mod preferences;
 mod versions;
 
-use better_legacy_core::{ManifestVersion, VersionType};
+use better_legacy_core::{FabricVersion, ManifestVersion, VersionType, current_fabric};
 use eframe::egui::{
     self, Align2, Pos2, Rect, Role, Sense, Stroke, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
     pos2, vec2,
@@ -22,7 +22,7 @@ pub const PASSWORD_ID: &str = "ely password";
 
 /// Release builds have one more line: the note about signing in.
 const MAIN: Vec2 = vec2(284.0, if CAN_LOG_IN { 232.0 } else { 252.0 });
-const PREFERENCES: Vec2 = vec2(600.0, 340.0);
+const PREFERENCES: Vec2 = vec2(600.0, 362.0);
 const VERSIONS: Vec2 = vec2(300.0, 360.0);
 const ACCOUNT_LIST: Vec2 = vec2(300.0, 324.0);
 const ACCOUNT_SIDE: Vec2 = vec2(326.0, 324.0);
@@ -142,6 +142,25 @@ fn list_box(ui: &mut Ui, below: f32, add: impl FnOnce(&mut Ui)) {
     inside.shrink_clip_rect(rect);
     inside.spacing_mut().item_spacing.y = 0.0;
     add(&mut inside);
+}
+
+/// Such as "Fabric 1.20.1".
+fn fabric_title(version: &FabricVersion) -> String {
+    format!("Fabric {}", version.game)
+}
+
+/// One Fabric version for each Minecraft version, newest Minecraft first, or
+/// none if the preferences hide them.
+fn fabric_list(app: &App) -> Vec<&FabricVersion> {
+    if !app.settings.preferences.modified {
+        return Vec::new();
+    }
+    let mut versions = current_fabric(&app.fabric);
+    if let Some(manifest) = &app.manifest {
+        let position = |game: &str| manifest.versions.iter().position(|v| v.id == game);
+        versions.sort_by_cached_key(|version| position(&version.game));
+    }
+    versions
 }
 
 /// Such as "Release 26.4.1".

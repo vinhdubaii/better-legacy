@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use better_legacy_core::{Progress, Stage};
+use better_legacy_core::{FabricVersion, Progress, Stage, current_fabric};
 
 use crate::problem::Problem;
 
@@ -167,6 +167,19 @@ impl Jobs {
     }
 }
 
+/// The Fabric version that the saved choice `id` means. A choice whose loader
+/// was updated elsewhere, such as by the command line tool, follows the update.
+pub fn chosen_fabric<'a>(versions: &'a [FabricVersion], id: &str) -> Option<&'a FabricVersion> {
+    if let Some(version) = versions.iter().find(|version| version.id == id) {
+        return Some(version);
+    }
+    let rest = id.strip_prefix("fabric-loader-")?;
+    current_fabric(versions).into_iter().find(|version| {
+        rest.strip_suffix(version.game.as_str())
+            .is_some_and(|loader| loader.ends_with('-'))
+    })
+}
+
 /// What the large button does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -327,6 +340,23 @@ mod tests {
         jobs.apply(old, JobEvent::Stage(Stage::Java));
 
         assert_eq!(stage_of(&jobs), Some((Stage::Metadata, 0, false)));
+    }
+
+    #[test]
+    fn a_saved_fabric_choice_follows_a_new_loader() {
+        let version = |loader: &str, game: &str| FabricVersion {
+            id: format!("fabric-loader-{loader}-{game}"),
+            game: game.to_owned(),
+            loader: loader.to_owned(),
+            state: better_legacy_core::LocalVersion::Installed,
+        };
+        let versions = [version("0.20.1", "1.20.1"), version("0.20.1", "26.4.1")];
+        let game = |id| chosen_fabric(&versions, id).map(|version| version.game.as_str());
+
+        assert_eq!(game("fabric-loader-0.20.1-26.4.1"), Some("26.4.1"));
+        assert_eq!(game("fabric-loader-0.19.0-1.20.1"), Some("1.20.1"));
+        assert_eq!(game("fabric-loader-0.19.0-1.21"), None);
+        assert_eq!(game("1.20.1"), None);
     }
 
     #[test]

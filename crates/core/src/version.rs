@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::fabric::Base;
 use crate::manifest::VersionType;
+use crate::version_id::VersionId;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +32,17 @@ pub struct VersionInfo {
     /// Used by older versions.
     pub minecraft_arguments: Option<String>,
     pub logging: Option<Logging>,
+    /// Set only for a Fabric version, which is built on a vanilla one.
+    #[serde(skip)]
+    pub(crate) base: Option<Base>,
+}
+
+impl VersionInfo {
+    /// The version whose folder holds the client jar of `id`: for a Fabric
+    /// version, the Minecraft version it is built on.
+    pub(crate) fn jar_id<'a>(&'a self, id: &'a VersionId) -> &'a VersionId {
+        self.base.as_ref().map_or(id, |base| &base.id)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -85,8 +98,16 @@ pub struct LibraryArtifact {
     /// Untrusted: validate before joining it to a directory.
     pub path: String,
     pub sha1: String,
-    pub size: u64,
+    /// Always there in Mojang's JSON. Some Maven libraries of Fabric come
+    /// without it, and are checked by their SHA1 alone.
+    #[serde(deserialize_with = "known_size")]
+    pub size: Option<u64>,
     pub url: String,
+}
+
+/// A size that has to be present.
+fn known_size<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(from).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -289,6 +310,13 @@ mod tests {
         let downloads = library.downloads.as_ref().unwrap();
         let classifiers = downloads.classifiers.as_ref().unwrap();
         assert!(classifiers.contains_key("natives-windows"));
+    }
+
+    #[test]
+    fn a_vanilla_library_without_a_size_is_still_refused() {
+        let json = r#"{ "path": "p", "sha1": "00", "url": "u" }"#;
+
+        assert!(serde_json::from_str::<LibraryArtifact>(json).is_err());
     }
 
     #[test]

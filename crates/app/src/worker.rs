@@ -9,10 +9,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use better_legacy_core::{
-    Account, DownloadOptions, GameLog, GameWindow, HttpFetcher, Installer, LaunchCommand,
-    LaunchOptions, LocalVersions, MetadataStore, Platform, Result, Settings, Stage, Update,
-    VersionId, VersionManifest, delete_version, install_version, local_versions, player, prepare,
-    start,
+    Account, DownloadOptions, FabricVersion, GameLog, GameWindow, HttpFetcher, Installer,
+    LaunchCommand, LaunchOptions, LocalVersions, MetadataStore, Platform, Result, Settings, Stage,
+    Update, VersionId, VersionManifest, delete_fabric, delete_version, fabric_versions,
+    install_fabric, install_version, local_versions, player, prepare, start,
 };
 use eframe::egui;
 use tokio::runtime::Runtime;
@@ -36,7 +36,15 @@ pub enum Event {
         checking: bool,
     },
     ManifestFailed(Problem),
-    Local(LocalVersions),
+    /// What is on disk.
+    Local(LocalVersions, Vec<FabricVersion>),
+    /// The Minecraft versions Fabric supports, or why they are not known.
+    FabricGames(std::result::Result<Vec<String>, Problem>),
+    /// Fabric was installed or updated for the Minecraft version `game`.
+    FabricInstalled {
+        game: String,
+        id: String,
+    },
     Job(u64, JobEvent),
     Deleted(Option<Problem>),
     FolderPicked(Option<PathBuf>),
@@ -75,6 +83,11 @@ impl Outbox {
 pub struct Request {
     pub manifest: Arc<VersionManifest>,
     pub id: VersionId,
+    /// What the user is told is being worked on, after "Minecraft".
+    pub name: String,
+    /// Set to install Fabric for the Minecraft version `id`, with this game
+    /// folder.
+    pub fabric: Option<PathBuf>,
     pub force: bool,
     /// `None` only installs.
     pub launch: Option<Launch>,
@@ -151,6 +164,18 @@ impl Worker {
         });
     }
 
+    /// Asks which Minecraft versions Fabric supports.
+    pub fn load_fabric_games(&self) {
+        let store = MetadataStore::new(&self.data_dir, self.fetcher.clone());
+        let outbox = self.outbox.clone();
+        self.spawn(async move {
+            let games = store.fabric_games().await.map_err(|error| {
+                Problem::new("Could not get the versions Fabric supports", &error)
+            });
+            outbox.send(Event::FabricGames(games));
+        });
+    }
+
     /// Looks for installed versions.
     pub fn scan(&self) {
         let (data_dir, outbox) = (self.data_dir.clone(), self.outbox.clone());
@@ -165,10 +190,11 @@ impl Worker {
         let fetcher = self.fetcher.clone();
         let outbox = self.outbox.clone();
         self.spawn(async move {
-            let id = request.id.to_string();
-            let title = match request.launch {
-                Some(_) => format!("Could not start Minecraft {id}"),
-                None => format!("Could not install Minecraft {id}"),
+            let name = &request.name;
+            let title = match (&request.fabric, &request.launch) {
+                (Some(_), _) => format!("Could not install Fabric for Minecraft {}", request.id),
+                (None, Some(_)) => format!("Could not start Minecraft {name}"),
+                (None, None) => format!("Could not install Minecraft {name}"),
             };
             let report = {
                 let outbox = outbox.clone();
@@ -196,11 +222,29 @@ impl Worker {
     }
 
     pub fn delete(&self, id: VersionId, game_dir: PathBuf) {
+        let title = format!("Could not delete Minecraft {id}");
+        self.remove(title, move |data_dir| {
+            delete_version(data_dir, &id, &game_dir)
+        });
+    }
+
+    /// Deletes Fabric for the Minecraft version `game`.
+    pub fn delete_fabric(&self, game: String, game_dir: PathBuf) {
+        let title = format!("Could not delete Fabric {game}");
+        self.remove(title, move |data_dir| {
+            delete_fabric(data_dir, &game, &game_dir)
+        });
+    }
+
+    fn remove(
+        &self,
+        title: String,
+        delete: impl FnOnce(&std::path::Path) -> Result<()> + Send + 'static,
+    ) {
         let (data_dir, outbox) = (self.data_dir.clone(), self.outbox.clone());
         self.spawn(async move {
-            let title = format!("Could not delete Minecraft {id}");
             let dir = data_dir.clone();
-            let result = blocking(move || delete_version(&dir, &id, &game_dir)).await;
+            let result = blocking(move || delete(&dir)).await;
             scan(data_dir, &outbox).await;
             let problem = result.err().map(|error| Problem::new(title, &error));
             outbox.send(Event::Deleted(problem));
@@ -284,8 +328,9 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 async fn scan(data_dir: PathBuf, outbox: &Outbox) {
-    let local = blocking(move || local_versions(&data_dir)).await;
-    outbox.send(Event::Local(local));
+    let (local, fabric) =
+        blocking(move || (local_versions(&data_dir), fabric_versions(&data_dir))).await;
+    outbox.send(Event::Local(local, fabric));
 }
 
 /// Downloads what is missing and, for a launch, builds the command and returns
@@ -337,10 +382,28 @@ async fn get_ready(
                     report(JobEvent::Progress(progress));
                 }
             }
-            // The cached Java runtime is used: nothing for the user to do.
+            // Nothing for the user to do: the cached Java runtime is used, or an
+            // older loader could not be removed and is ignored.
             Update::Warning(_) => {}
         }
     };
+    if let Some(game_dir) = &request.fabric {
+        let installed = install_fabric(
+            &store,
+            &installer,
+            &request.manifest,
+            &request.id,
+            None,
+            game_dir,
+            on_update,
+        )
+        .await?;
+        outbox.send(Event::FabricInstalled {
+            game: request.id.to_string(),
+            id: installed.id.to_string(),
+        });
+        return Ok(None);
+    }
     let ready = install_version(
         &store,
         &installer,

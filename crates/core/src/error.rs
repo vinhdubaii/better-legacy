@@ -58,6 +58,15 @@ pub enum Error {
     #[error("unknown version: {0:?}")]
     UnknownVersion(String),
 
+    #[error("Fabric does not support Minecraft {0}")]
+    UnsupportedByFabric(String),
+
+    #[error("Fabric has no loader {loader} for Minecraft {game}")]
+    UnknownLoader { loader: String, game: String },
+
+    #[error("Fabric has no stable loader for Minecraft {0}, choose a loader version")]
+    NoStableLoader(String),
+
     #[error("version {id} is not supported yet: {reason}")]
     UnsupportedVersion { id: String, reason: &'static str },
 

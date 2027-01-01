@@ -1,6 +1,6 @@
 //! Puts the game files of a version under the data directory. Java is in `java`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use crate::files::write_atomic;
 use crate::libraries;
 use crate::paths;
 use crate::rules::Platform;
-use crate::version::VersionInfo;
+use crate::version::{LibraryArtifact, VersionInfo};
 use crate::version_id::VersionId;
 
 pub struct Installer<F = HttpFetcher> {
@@ -58,16 +58,25 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
             url: index.url.clone(),
             path: self.data_dir.join("assets/indexes").join(index_name),
             sha1: index.sha1.to_ascii_lowercase(),
-            size: index.size,
+            size: Some(index.size),
         };
 
         // Present until the end, so that a download which was cancelled or
         // failed does not look installed.
-        let marker = incomplete_marker(&self.data_dir, id);
-        write_atomic(&marker, b"").map_err(|source| Error::Io {
-            path: marker.clone(),
-            source,
-        })?;
+        let mut markers = vec![incomplete_marker(&self.data_dir, id)];
+        // A Fabric version brings its vanilla version with it, which counts as
+        // incomplete too unless it was already there.
+        if let Some(base) = &info.base
+            && !is_installed(&self.data_dir, &base.id)
+        {
+            markers.push(incomplete_marker(&self.data_dir, &base.id));
+        }
+        for marker in &markers {
+            write_atomic(marker, b"").map_err(|source| Error::Io {
+                path: marker.clone(),
+                source,
+            })?;
+        }
 
         // The index comes first: it names the rest of the files.
         let silent = Arc::new(Tracker::new(Progress::default(), |_| {}));
@@ -81,19 +90,21 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
         self.add_assets(id, &index_task.path, &mut files)?;
 
         let files = without_duplicates(files)?;
-        let bytes = |total: u64, file: &FileTask| total.saturating_add(file.size);
+        let bytes = |total: u64, file: &FileTask| total.saturating_add(file.size.unwrap_or(0));
         let start = Progress {
             files_done: 1,
             files_total: 1 + files.len() as u64,
-            bytes_done: index_task.size,
-            bytes_total: files.iter().fold(index_task.size, bytes),
+            bytes_done: index.size,
+            bytes_total: files.iter().fold(index.size, bytes),
         };
         let tracker = Arc::new(Tracker::new(start, progress));
         summary.add(download_all(&self.fetcher, files, &self.options, &tracker).await?);
-        fs::remove_file(&marker).map_err(|source| Error::Io {
-            path: marker,
-            source,
-        })?;
+        for marker in markers {
+            fs::remove_file(&marker).map_err(|source| Error::Io {
+                path: marker,
+                source,
+            })?;
+        }
         Ok(summary)
     }
 
@@ -104,20 +115,32 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
         };
         let mut files = vec![FileTask {
             url: client.url.clone(),
-            path: client_jar(&self.data_dir, id),
+            path: client_jar(&self.data_dir, info.jar_id(id)),
             sha1: client.sha1.to_ascii_lowercase(),
-            size: client.size,
+            size: Some(client.size),
         }];
 
         let libraries_dir = libraries_dir(&self.data_dir);
-        for library in libraries::resolve(&info.libraries, &self.platform)? {
-            let artifact = library.artifact;
-            files.push(FileTask {
+        let library_task = |artifact: &LibraryArtifact| -> Result<FileTask> {
+            Ok(FileTask {
                 url: artifact.url.clone(),
                 path: libraries_dir.join(paths::relative(&artifact.path)?),
                 sha1: artifact.sha1.to_ascii_lowercase(),
                 size: artifact.size,
-            });
+            })
+        };
+        for library in libraries::resolve(&info.libraries, &self.platform)? {
+            files.push(library_task(library.artifact)?);
+        }
+        if let Some(base) = &info.base {
+            // The profile's own file wins where both would be saved.
+            let taken: HashSet<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+            for library in libraries::resolve(&base.replaced, &self.platform)? {
+                let task = library_task(library.artifact)?;
+                if !taken.contains(&task.path) {
+                    files.push(task);
+                }
+            }
         }
 
         let logging = info.logging.as_ref();
@@ -127,7 +150,7 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
                 url: file.url.clone(),
                 path: log_config(&self.data_dir, &file.id)?,
                 sha1: file.sha1.to_ascii_lowercase(),
-                size: file.size,
+                size: Some(file.size),
             });
         }
         Ok(files)
@@ -161,11 +184,16 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
                 url: object_url(&hash),
                 path: objects_dir.join(&hash[..2]).join(&hash),
                 sha1: hash,
-                size,
+                size: Some(size),
             });
         }
         Ok(())
     }
+}
+
+/// Whether the client of `id` is there and its last download finished.
+pub(crate) fn is_installed(data_dir: &Path, id: &VersionId) -> bool {
+    client_jar(data_dir, id).is_file() && !incomplete_marker(data_dir, id).exists()
 }
 
 /// The directory of one version.

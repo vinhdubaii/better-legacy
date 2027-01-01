@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 
 use crate::error::{Error, Result};
+use crate::fabric::{merge, read_profile};
 use crate::fetch::{Fetch, HttpFetcher};
 use crate::files::{sha1_hex, write_atomic};
 use crate::manifest::VersionManifest;
@@ -24,7 +25,7 @@ pub struct FetchedManifest {
 
 /// Fetches version metadata and caches it under a data directory.
 pub struct MetadataStore<F = HttpFetcher> {
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     fetcher: F,
 }
 
@@ -95,13 +96,27 @@ impl<F: Fetch> MetadataStore<F> {
         Ok(info)
     }
 
+    /// What is needed to install or start `id`: a version listed in
+    /// `manifest`, or a Fabric version that was installed before.
+    ///
+    /// For a Fabric version only its vanilla version may need the network.
+    pub async fn resolve(&self, manifest: &VersionManifest, id: &str) -> Result<VersionInfo> {
+        if manifest.find(id).is_none()
+            && let Some(profile) = read_profile(&self.data_dir, &VersionId::new(id)?)?
+        {
+            let parent = self.version(manifest, &profile.inherits_from).await?;
+            return merge(parent, &profile);
+        }
+        self.version(manifest, id).await
+    }
+
     async fn download_manifest(&self) -> Result<(VersionManifest, Vec<u8>)> {
         let bytes = self.get(MANIFEST_URL).await?;
         let manifest = parse_json(&bytes, "the version manifest")?;
         Ok((manifest, bytes))
     }
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>> {
+    pub(crate) async fn get(&self, url: &str) -> Result<Vec<u8>> {
         let result = self.fetcher.get(url).await;
         result.map_err(|source| Error::Network {
             url: url.to_owned(),

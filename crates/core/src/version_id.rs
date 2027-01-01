@@ -31,8 +31,9 @@ impl fmt::Display for VersionId {
 }
 
 fn is_safe(id: &str) -> bool {
-    // Old IDs such as "1.14 Pre-Release 1" contain spaces.
-    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ');
+    // Old IDs such as "1.14 Pre-Release 1" contain spaces, and old Fabric
+    // loaders have a "+" in their version.
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '+');
     // Windows drops trailing dots and spaces. This also rejects "." and "..".
     let bad_edge = id.starts_with(['.', ' ']) || id.ends_with(['.', ' ']);
 
@@ -71,6 +72,7 @@ mod tests {
             "3D Shareware v1.34",
             "c0.30_01c",
             "rd-132211",
+            "fabric-loader-0.4.0+build.125-1.14",
         ];
         for id in ids {
             assert!(VersionId::new(id).is_ok(), "{id}");

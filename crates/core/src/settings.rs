@@ -38,6 +38,8 @@ pub struct Preferences {
     pub snapshots: bool,
     /// Versions older than 1.7.10.
     pub old_releases: bool,
+    /// Installed Fabric versions.
+    pub modified: bool,
     pub only_installed: bool,
     /// Largest heap in MiB. `None` is Auto: the version's own setting.
     pub memory: Option<u32>,
@@ -53,6 +55,7 @@ impl Default for Preferences {
             fullscreen: false,
             snapshots: false,
             old_releases: false,
+            modified: true,
             only_installed: false,
             memory: None,
         }
@@ -267,6 +270,7 @@ mod tests {
                 fullscreen: true,
                 snapshots: true,
                 old_releases: true,
+                modified: false,
                 only_installed: true,
                 memory: Some(4096),
             },
@@ -308,6 +312,8 @@ mod tests {
         assert_eq!(warning, None);
         assert_eq!(settings.preferences.width, 1);
         assert_eq!(settings.preferences.height, 480);
+        // Added with Fabric, and on for settings saved before it.
+        assert!(settings.preferences.modified);
         assert_eq!(settings.preferences.memory, Some(MIN_MEMORY));
     }
 

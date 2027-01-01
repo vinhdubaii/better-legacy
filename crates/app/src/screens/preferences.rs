@@ -43,6 +43,7 @@ pub fn show(app: &mut App, ui: &mut Ui, frame: &eframe::Frame) {
         ui.vertical(|ui| {
             ui.checkbox(&mut app.draft.snapshots, "Snapshots");
             ui.checkbox(&mut app.draft.old_releases, "Old releases (before 1.7.10)");
+            ui.checkbox(&mut app.draft.modified, "Modified (Fabric)");
             ui.checkbox(&mut app.draft.only_installed, "Only installed");
         });
     });

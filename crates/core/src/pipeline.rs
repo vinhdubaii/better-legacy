@@ -63,7 +63,7 @@ where
     };
 
     on_update(Update::Stage(Stage::Metadata));
-    let info = store.version(manifest, id.as_str()).await?;
+    let info = store.resolve(manifest, id.as_str()).await?;
 
     on_update(Update::Stage(Stage::GameFiles));
     installer.install(id, &info, progress()).await?;

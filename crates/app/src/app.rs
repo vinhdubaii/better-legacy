@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use better_legacy_core::{
-    Account, GameWindow, HttpFetcher, LocalVersion, LocalVersions, ManifestVersion, Settings,
-    VersionId, VersionManifest,
+    Account, FabricVersion, GameWindow, HttpFetcher, LocalVersion, LocalVersions, ManifestVersion,
+    Settings, VersionId, VersionManifest,
 };
 use eframe::egui;
 use tokio::sync::oneshot;
@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use crate::background::Background;
 use crate::draft::Draft;
 use crate::problem::Problem;
-use crate::state::{Exit, Jobs, Notice, Purpose, Screen};
+use crate::state::{Exit, Jobs, Notice, Purpose, Screen, chosen_fabric};
 use crate::worker::{Event, Launch, Request, Worker};
 use crate::{screens, theme};
 
@@ -29,6 +29,25 @@ pub enum Dialog {
     Failed(Problem),
     Crashed(Exit),
     ConfirmDelete(VersionId),
+    /// Fabric for this Minecraft version.
+    ConfirmDeleteFabric(String),
+}
+
+/// The version the main panel acts on.
+#[derive(Clone, Copy)]
+pub enum Selected<'a> {
+    Vanilla(&'a ManifestVersion),
+    Fabric(&'a FabricVersion),
+}
+
+impl<'a> Selected<'a> {
+    /// The ID to install or start.
+    pub fn id(self) -> &'a str {
+        match self {
+            Self::Vanilla(version) => &version.id,
+            Self::Fabric(version) => &version.id,
+        }
+    }
 }
 
 /// The Ely.by sign-in form. The password is wiped when it is dropped.
@@ -85,6 +104,11 @@ pub struct App {
     /// Why the list is missing or may be out of date.
     pub list_problem: Option<Problem>,
     pub local: LocalVersions,
+    /// The Fabric versions on disk.
+    pub fabric: Vec<FabricVersion>,
+    /// What Fabric supports, once asked.
+    pub fabric_games: Option<std::result::Result<Vec<String>, Problem>>,
+    loading_fabric_games: bool,
     pub force_update: bool,
     pub screen: Screen,
     pub draft: Draft,
@@ -128,6 +152,9 @@ impl App {
             checking: true,
             list_problem: None,
             local: LocalVersions::new(),
+            fabric: Vec::new(),
+            fabric_games: None,
+            loading_fabric_games: false,
             force_update: false,
             screen: Screen::Home,
             draft,
@@ -167,7 +194,15 @@ impl App {
                     }
                     self.list_problem = Some(problem);
                 }
-                Event::Local(local) => self.local = local,
+                Event::Local(local, fabric) => {
+                    self.local = local;
+                    self.fabric = fabric;
+                }
+                Event::FabricGames(games) => {
+                    self.loading_fabric_games = false;
+                    self.fabric_games = Some(games);
+                }
+                Event::FabricInstalled { game, id } => self.fabric_installed(&game, id),
                 Event::Job(job, event) => {
                     match self.jobs.apply(job, event) {
                         Some(Notice::Failed(problem)) => {
@@ -229,12 +264,32 @@ impl App {
     }
 
     /// The chosen version, or the latest release if there is none or it is gone.
-    pub fn selected_version(&self) -> Option<&ManifestVersion> {
+    pub fn selected_version(&self) -> Option<Selected<'_>> {
         let manifest = self.manifest.as_ref()?;
         let chosen = self.settings.version.as_deref();
+        if let Some(fabric) = chosen.and_then(|id| chosen_fabric(&self.fabric, id)) {
+            return Some(Selected::Fabric(fabric));
+        }
         chosen
             .and_then(|id| manifest.find(id))
             .or_else(|| manifest.find(&manifest.latest.release))
+            .map(Selected::Vanilla)
+    }
+
+    /// Keeps the choice on Fabric when its loader, and so its ID, changed.
+    fn fabric_installed(&mut self, game: &str, id: String) {
+        let replaced = |chosen: &str| {
+            self.fabric
+                .iter()
+                .any(|old| old.id == chosen && old.game == game && old.id != id)
+        };
+        if self.settings.version.as_deref().is_some_and(replaced) {
+            self.settings.version = Some(id.clone());
+            self.save();
+        }
+        if self.version_row.as_deref().is_some_and(replaced) {
+            self.version_row = Some(id);
+        }
     }
 
     pub fn installed(&self, id: &str) -> bool {
@@ -256,11 +311,45 @@ impl App {
             self.ely_form = None;
         }
         self.screen = screen;
+        if screen == Screen::Versions && !matches!(self.fabric_games, Some(Ok(_))) {
+            self.load_fabric_games();
+        }
+    }
+
+    fn load_fabric_games(&mut self) {
+        if !self.loading_fabric_games {
+            self.loading_fabric_games = true;
+            self.fabric_games = None;
+            self.worker.load_fabric_games();
+        }
     }
 
     /// Installs `id`, and then starts it if the purpose is to play. With `force`,
     /// every file is downloaded again.
     pub fn start(&mut self, purpose: Purpose, id: &str, force: bool) {
+        let fabric = self.fabric.iter().find(|version| version.id == id);
+        let name = match fabric {
+            Some(version) => format!("{} with Fabric", version.game),
+            None => id.to_owned(),
+        };
+        self.start_job(purpose, id, name, None, force);
+    }
+
+    /// Installs Fabric for the Minecraft version `game`, or updates its loader.
+    pub fn install_fabric(&mut self, game: &str) {
+        let game_dir = self.settings.game_dir(&self.data_dir);
+        let name = format!("{game} with Fabric");
+        self.start_job(Purpose::Install, game, name, Some(game_dir), false);
+    }
+
+    fn start_job(
+        &mut self,
+        purpose: Purpose,
+        id: &str,
+        name: String,
+        fabric: Option<PathBuf>,
+        force: bool,
+    ) {
         let Some(manifest) = self.manifest.clone() else {
             return;
         };
@@ -288,12 +377,14 @@ impl App {
             }
         };
         self.notice = None;
-        let Some(job) = self.jobs.begin(purpose, id) else {
+        let Some(job) = self.jobs.begin(purpose, &name) else {
             return;
         };
         let request = Request {
             manifest,
             id: version,
+            name,
+            fabric,
             force,
             launch,
         };
@@ -322,11 +413,23 @@ impl App {
         self.worker.delete(id, game_dir);
     }
 
+    pub fn delete_fabric(&mut self, game: String) {
+        if !self.idle() {
+            return;
+        }
+        self.deleting = true;
+        let game_dir = self.settings.game_dir(&self.data_dir);
+        self.worker.delete_fabric(game, game_dir);
+    }
+
     pub fn refresh(&mut self) {
         if !self.checking {
             self.checking = true;
             self.worker.load_manifest(false);
             self.worker.scan();
+            if self.screen == Screen::Versions {
+                self.load_fabric_games();
+            }
         }
     }
 

@@ -149,6 +149,7 @@ pub fn dialog(app: &mut App, context: &egui::Context) {
     };
     let mut close = false;
     let mut delete = None;
+    let mut delete_fabric = None;
     let mut open_log = None;
     let frame = egui::Frame::popup(&context.global_style()).inner_margin(16);
     let modal = Modal::new(Id::unique("dialog"))
@@ -203,6 +204,20 @@ pub fn dialog(app: &mut App, context: &egui::Context) {
                         close = ui.button("Cancel").clicked();
                     });
                 }
+                Dialog::ConfirmDeleteFabric(game) => {
+                    ui.set_width(380.0);
+                    ui.heading(format!("Delete Fabric {game}?"));
+                    ui.label(
+                        "Only the Fabric version folder is deleted. Your mods, worlds, Minecraft \
+                     itself, libraries and assets are kept.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            delete_fabric = Some(game.clone());
+                        }
+                        close = ui.button("Cancel").clicked();
+                    });
+                }
             }
         });
     if let Some(folder) = open_log {
@@ -210,6 +225,8 @@ pub fn dialog(app: &mut App, context: &egui::Context) {
     }
     if let Some(id) = delete {
         app.delete(id);
+    } else if let Some(game) = delete_fabric {
+        app.delete_fabric(game);
     } else if !close && !modal.should_close() && app.dialog.is_none() {
         app.dialog = Some(dialog);
     }

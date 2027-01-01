@@ -15,6 +15,7 @@ pub struct Draft {
     pub fullscreen: bool,
     pub snapshots: bool,
     pub old_releases: bool,
+    pub modified: bool,
     pub only_installed: bool,
     pub auto_memory: bool,
     pub memory: u32,
@@ -30,6 +31,7 @@ impl Draft {
             fullscreen: preferences.fullscreen,
             snapshots: preferences.snapshots,
             old_releases: preferences.old_releases,
+            modified: preferences.modified,
             only_installed: preferences.only_installed,
             auto_memory: preferences.memory.is_none(),
             memory: preferences.memory.unwrap_or(MEMORY),
@@ -58,6 +60,7 @@ impl Draft {
             fullscreen: self.fullscreen,
             snapshots: self.snapshots,
             old_releases: self.old_releases,
+            modified: self.modified,
             only_installed: self.only_installed,
             memory: (!self.auto_memory).then_some(self.memory),
         })
@@ -75,6 +78,7 @@ mod tests {
             game_dir: Some(std::env::temp_dir().join("elsewhere")),
             memory: Some(4096),
             fullscreen: true,
+            modified: false,
             ..Preferences::default()
         };
 

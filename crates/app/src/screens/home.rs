@@ -1,12 +1,12 @@
 //! The main panel: account, version and the large button.
 
-use better_legacy_core::{Account, visible_versions};
+use better_legacy_core::{Account, LocalVersion, VersionId, mods_dir, visible_versions};
 use eframe::egui::{
     self, Align2, Button, Checkbox, ComboBox, FontId, OpenUrl, Popup, RichText, Role, Sense,
     TextStyle, Ui, WidgetInfo, vec2,
 };
 
-use crate::app::{App, CAN_LOG_IN};
+use crate::app::{App, CAN_LOG_IN, Selected};
 use crate::icons::{self, Icon};
 use crate::state::{Action, Purpose, Screen, play_button};
 use crate::theme;
@@ -96,7 +96,8 @@ fn version_box(app: &mut App, ui: &mut Ui, width: f32) {
         (Some(manifest), Some(_)) if app.settings.version.is_none() => {
             format!("Latest release {}", manifest.latest.release)
         }
-        (_, Some(version)) => super::title(version),
+        (_, Some(Selected::Vanilla(version))) => super::title(version),
+        (_, Some(Selected::Fabric(version))) => super::fabric_title(version),
         _ if app.checking => "Loading versions…".to_owned(),
         _ => "No version list".to_owned(),
     };
@@ -115,6 +116,18 @@ fn version_box(app: &mut App, ui: &mut Ui, width: f32) {
                 let latest = format!("Latest release {}", manifest.latest.release);
                 if ui.selectable_label(current.is_none(), latest).clicked() {
                     chosen = Some(None);
+                }
+                for version in super::fabric_list(app) {
+                    if version.state != LocalVersion::Installed {
+                        continue;
+                    }
+                    let selected = current == Some(version.id.as_str());
+                    if ui
+                        .selectable_label(selected, super::fabric_title(version))
+                        .clicked()
+                    {
+                        chosen = Some(Some(version.id.clone()));
+                    }
                 }
                 let preferences = &app.settings.preferences;
                 for version in visible_versions(manifest, preferences, &app.local) {
@@ -135,7 +148,9 @@ fn version_box(app: &mut App, ui: &mut Ui, width: f32) {
 }
 
 fn large_button(app: &mut App, ui: &mut Ui, width: f32) {
-    let id = app.selected_version().map(|version| version.id.clone());
+    let id = app
+        .selected_version()
+        .map(|version| version.id().to_owned());
     let button = play_button(
         id.as_deref().is_some_and(|id| app.installed(id)),
         app.settings.account().is_some(),
@@ -167,8 +182,21 @@ fn icon_row(app: &mut App, ui: &mut Ui, width: f32) {
         if icons::button(ui, size, Icon::Feedback, "Send feedback", true).clicked() {
             ui.ctx().open_url(OpenUrl::new_tab(ISSUES_URL));
         }
-        if icons::button(ui, size, Icon::Folder, "Open game folder", true).clicked() {
-            let folder = app.settings.game_dir(&app.data_dir);
+        // With Fabric chosen, the folder people want is the one for its mods.
+        let game = match app.selected_version() {
+            Some(Selected::Fabric(version)) => VersionId::new(&version.game).ok(),
+            _ => None,
+        };
+        let tooltip = if game.is_some() {
+            "Open mods folder"
+        } else {
+            "Open game folder"
+        };
+        if icons::button(ui, size, Icon::Folder, tooltip, true).clicked() {
+            let mut folder = app.settings.game_dir(&app.data_dir);
+            if let Some(game) = &game {
+                folder = mods_dir(&folder, game);
+            }
             app.open_folder(&folder);
         }
         let can_refresh = app.idle() && !app.checking;

@@ -23,15 +23,15 @@ pub(crate) enum Existing {
     Invalid,
 }
 
-/// Compares the file at `path` with the expected size and lowercase SHA-1,
-/// without reading all of it into memory.
-pub(crate) fn check_file(path: &Path, size: u64, sha1: &str) -> Existing {
+/// Compares the file at `path` with the expected size, if known, and lowercase
+/// SHA-1, without reading all of it into memory.
+pub(crate) fn check_file(path: &Path, size: Option<u64>, sha1: &str) -> Existing {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Existing::Missing,
         Err(_) => return Existing::Invalid,
     };
-    if !metadata.is_file() || metadata.len() != size {
+    if !metadata.is_file() || size.is_some_and(|size| metadata.len() != size) {
         return Existing::Invalid;
     }
     match file_sha1(path) {
@@ -83,12 +83,14 @@ mod tests {
         let path = dir.path().join("file");
         let sha1 = sha1_hex(b"abc");
 
-        assert_eq!(check_file(&path, 3, &sha1), Existing::Missing);
+        assert_eq!(check_file(&path, Some(3), &sha1), Existing::Missing);
         fs::write(&path, b"abc").unwrap();
-        assert_eq!(check_file(&path, 3, &sha1), Existing::Valid);
-        assert_eq!(check_file(&path, 4, &sha1), Existing::Invalid);
+        assert_eq!(check_file(&path, Some(3), &sha1), Existing::Valid);
+        assert_eq!(check_file(&path, None, &sha1), Existing::Valid);
+        assert_eq!(check_file(&path, Some(4), &sha1), Existing::Invalid);
         fs::write(&path, b"abd").unwrap();
-        assert_eq!(check_file(&path, 3, &sha1), Existing::Invalid);
+        assert_eq!(check_file(&path, Some(3), &sha1), Existing::Invalid);
+        assert_eq!(check_file(&path, None, &sha1), Existing::Invalid);
     }
 
     #[test]

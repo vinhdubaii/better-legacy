@@ -12,8 +12,8 @@ use rpassword as _;
 use anyhow::{Context, Result};
 use better_legacy_core::{
     APP_NAME, DownloadOptions, HttpFetcher, Installer, JavaInstall, LaunchCommand, LaunchOptions,
-    MetadataStore, Platform, Player, Progress, Session, Summary, VersionId, VersionInfo,
-    VersionManifest, VersionType, check_java, default_data_dir, prepare, run,
+    MetadataStore, Platform, Player, Progress, Session, Summary, Update, VersionId, VersionInfo,
+    VersionManifest, VersionType, check_java, default_data_dir, install_fabric, prepare, run,
 };
 #[cfg(debug_assertions)]
 use better_legacy_core::{Account, AccountKind, Accounts, Error, Settings};
@@ -60,6 +60,11 @@ enum Command {
     },
     /// Get a version ready and start the game
     Launch(LaunchArgs),
+    /// Manage the Fabric mod loader
+    Fabric {
+        #[command(subcommand)]
+        command: FabricCommand,
+    },
     /// Sign in. The password is asked for, never passed as an argument
     #[cfg(debug_assertions)]
     Login {
@@ -77,9 +82,24 @@ enum Command {
     Accounts,
 }
 
+#[derive(Subcommand)]
+enum FabricCommand {
+    /// Install Fabric for a Minecraft version, or change its loader
+    Install {
+        /// A Minecraft version, or "latest" for the latest release
+        game: String,
+        /// Fabric Loader version [default: the newest stable one]
+        #[arg(long)]
+        loader: Option<String>,
+        /// Where to create the mods folder [default: <data-dir>/game]
+        #[arg(long)]
+        game_dir: Option<PathBuf>,
+    },
+}
+
 #[derive(clap::Args)]
 struct LaunchArgs {
-    /// A version ID, or "latest" for the latest release
+    /// A version ID, "latest" for the latest release, or an installed Fabric ID
     id: String,
     /// Player name: 1 to 16 letters, digits or underscores
     #[arg(long, required_unless_present = "account")]
@@ -123,25 +143,70 @@ async fn main() -> Result<()> {
         Command::List { all } => list(&mut io::stdout().lock(), &manifest, all)?,
         Command::Info { id } => {
             let id = resolve_id(&manifest, &id);
-            let info = store.version(&manifest, id).await?;
+            let info = store.resolve(&manifest, id).await?;
             print_info(&mut io::stdout().lock(), &info)?;
         }
         Command::Download { id, force } => {
             let id = VersionId::new(resolve_id(&manifest, &id))?;
-            let info = store.version(&manifest, id.as_str()).await?;
+            let info = store.resolve(&manifest, id.as_str()).await?;
             download(fetcher, &data_dir, &id, &info, force).await?;
         }
         Command::Java { id } => {
             let id = resolve_id(&manifest, &id);
-            let info = store.version(&manifest, id).await?;
+            let info = store.resolve(&manifest, id).await?;
             java(fetcher, &data_dir, &info).await?;
         }
         Command::Launch(args) => {
             // Fails before the downloads if this build cannot start the game.
             let player = who(&args, &data_dir, &fetcher).await?;
             let id = VersionId::new(resolve_id(&manifest, &args.id))?;
-            let info = store.version(&manifest, id.as_str()).await?;
+            let info = store.resolve(&manifest, id.as_str()).await?;
             launch(fetcher, &data_dir, &id, &info, player, args).await?;
+        }
+        Command::Fabric {
+            command:
+                FabricCommand::Install {
+                    game,
+                    loader,
+                    game_dir,
+                },
+        } => {
+            let game = VersionId::new(resolve_id(&manifest, &game))?;
+            let game_dir = game_dir.unwrap_or_else(|| data_dir.join("game"));
+            let installer = Installer::new(
+                &data_dir,
+                fetcher,
+                Platform::target(),
+                DownloadOptions::default(),
+            );
+            eprintln!("Installing Fabric for {game}");
+            let terminal = io::stderr().is_terminal();
+            let print = progress_printer(terminal);
+            let installed = install_fabric(
+                &store,
+                &installer,
+                &manifest,
+                &game,
+                loader.as_deref(),
+                &game_dir,
+                move |update| match update {
+                    Update::Progress(progress) => print(progress),
+                    Update::Warning(reason) => {
+                        eprintln!("warning: {:#}", anyhow::Error::new(reason));
+                    }
+                    Update::Stage(_) => {}
+                },
+            )
+            .await;
+            end_progress(terminal);
+            let installed = installed?;
+
+            // A path is relative to where this was typed.
+            let mods = std::path::absolute(&installed.mods_dir)?;
+            let out = &mut io::stdout().lock();
+            writeln!(out, "Installed:       {}", installed.id)?;
+            writeln!(out, "Fabric Loader:   {}", installed.loader)?;
+            writeln!(out, "Mods folder:     {}", mods.display())?;
         }
         #[cfg(debug_assertions)]
         Command::Login { .. } | Command::Logout { .. } | Command::Accounts => {}

@@ -156,10 +156,9 @@ impl<F: Fetch + FetchStream + Send + Sync + 'static> Installer<F> {
                 source,
             })?;
         }
-        let bytes_total = plan
-            .files
-            .iter()
-            .fold(0, |total: u64, file| total.saturating_add(file.size));
+        let bytes_total = plan.files.iter().fold(0, |total: u64, file| {
+            total.saturating_add(file.size.unwrap_or(0))
+        });
         let start = Progress {
             files_total: plan.files.len() as u64,
             bytes_total,
@@ -273,7 +272,7 @@ fn plan(manifest: &FileManifest, home: &Path) -> Result<Plan> {
                 url: downloads.raw.url.clone(),
                 path,
                 sha1: downloads.raw.sha1.to_ascii_lowercase(),
-                size: downloads.raw.size,
+                size: Some(downloads.raw.size),
             }),
             Entry::Directory => directories.push(path),
             Entry::Link => return Err(unsupported("a link, which is not supported on Windows")),
@@ -350,7 +349,7 @@ mod tests {
             let plan = plan(&manifest, Path::new("home"))
                 .unwrap_or_else(|error| panic!("{component}: {error}"));
 
-            let size: u64 = plan.files.iter().map(|file| file.size).sum();
+            let size: u64 = plan.files.iter().filter_map(|file| file.size).sum();
             println!(
                 "{component} {}: {} files, {:.1} MiB",
                 release.version.name,

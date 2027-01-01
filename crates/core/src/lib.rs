@@ -12,6 +12,7 @@ mod ely;
 #[cfg(not(debug_assertions))]
 use sha2 as _;
 mod error;
+mod fabric;
 mod fetch;
 mod files;
 mod gamelog;
@@ -32,11 +33,15 @@ pub mod version;
 mod version_id;
 
 pub use account::{Account, AccountKind, Player, player};
-pub use catalog::{LocalVersion, LocalVersions, delete_version, local_versions, visible_versions};
+pub use catalog::{
+    FabricVersion, LocalVersion, LocalVersions, current_fabric, delete_fabric, delete_version,
+    fabric_versions, local_versions, visible_versions,
+};
 pub use download::{DownloadOptions, Progress, Summary};
 #[cfg(debug_assertions)]
 pub use ely::{Accounts, AuthNetwork, Dpapi, HttpAnswer, Protector};
 pub use error::{Error, Result};
+pub use fabric::{FabricInstall, install_fabric, mods_dir};
 pub use fetch::{
     BoxError, ChunkResult, ChunkStream, Fetch, FetchResult, FetchStream, HttpFetcher, HttpStatus,
 };

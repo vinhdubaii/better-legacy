@@ -8,6 +8,7 @@ use std::path::{self, Path, PathBuf};
 
 use crate::arguments::{self, Parts, Values};
 use crate::error::{Error, Result};
+use crate::fabric::mods_dir;
 use crate::install::{client_jar, libraries_dir, log_config, version_dir};
 use crate::libraries::{self, LibraryKind};
 use crate::natives;
@@ -131,6 +132,15 @@ pub fn prepare(
         None => None,
     };
 
+    let mut extra_jvm = Vec::new();
+    // Fabric Loader reads mods from here instead of `<game folder>/mods`.
+    if let Some(base) = &info.base {
+        let mods = mods_dir(&game_dir, &base.id);
+        create_dir(&mods)?;
+        extra_jvm.push(format!("-Dfabric.modsFolder={}", text(&mods)?));
+    }
+    extra_jvm.extend_from_slice(&options.jvm_arguments);
+
     let arguments = arguments::assemble(Parts {
         templates,
         values: &values,
@@ -138,7 +148,7 @@ pub fn prepare(
             .as_ref()
             .map(|(argument, path)| (*argument, path.as_str())),
         memory: options.memory,
-        extra_jvm: &options.jvm_arguments,
+        extra_jvm: &extra_jvm,
         main_class: &info.main_class,
     })?;
 
@@ -166,7 +176,7 @@ fn classpath(
             entries.push(libraries_dir.join(paths::relative(&library.artifact.path)?));
         }
     }
-    entries.push(client_jar(data_dir, id));
+    entries.push(client_jar(data_dir, info.jar_id(id)));
 
     // Windows ignores case in file names, so the comparison does too.
     let mut seen = HashSet::new();
