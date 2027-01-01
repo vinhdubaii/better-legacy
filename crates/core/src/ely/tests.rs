@@ -149,7 +149,9 @@ async fn signing_in_and_playing_adds_the_agent_only_for_ely() {
     assert_eq!(player.notice, None);
     let jar = root
         .path()
-        .join("data dir/authlib-injector/authlib-injector-1.2.8.jar");
+        .join("data dir")
+        .join("authlib-injector")
+        .join("authlib-injector-1.2.8.jar");
     assert_eq!(
         player.jvm_arguments,
         [format!("-javaagent:{}=ely.by", jar.display())]
