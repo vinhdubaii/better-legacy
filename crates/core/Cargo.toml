@@ -21,4 +21,4 @@ zip.workspace = true
 windows-version.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["sync", "test-util"] }

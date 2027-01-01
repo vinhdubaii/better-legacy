@@ -26,12 +26,22 @@ pub struct LaunchOptions {
     pub data_dir: PathBuf,
     /// Where the game keeps worlds and settings. It is also where it runs.
     pub game_dir: PathBuf,
-    /// The console launcher of the Java runtime, `java.exe`.
+    /// The launcher of the Java runtime, `java.exe` or `javaw.exe`.
     pub java: PathBuf,
     /// Largest heap in MiB, instead of the version's own setting.
     pub memory: Option<u32>,
     /// Added after the version's JVM arguments, such as a `-javaagent`.
     pub jvm_arguments: Vec<String>,
+    /// Size of the game window. `None` leaves it to the game.
+    pub window: Option<GameWindow>,
+}
+
+/// How the game window opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameWindow {
+    pub width: u32,
+    pub height: u32,
+    pub fullscreen: bool,
 }
 
 /// A program, its arguments and where to run it.
@@ -80,7 +90,7 @@ pub fn prepare(
 
     let token = &session.access_token;
     let uuid = &session.uuid;
-    let values = Values::from([
+    let mut values = Values::from([
         ("auth_player_name", session.player_name.clone()),
         ("auth_uuid", uuid.clone()),
         ("uuid", uuid.clone()),
@@ -104,8 +114,12 @@ pub fn prepare(
         ("launcher_name", "better-legacy".to_owned()),
         ("launcher_version", env!("CARGO_PKG_VERSION").to_owned()),
     ]);
+    if let Some(window) = options.window {
+        values.insert("resolution_width", window.width.to_string());
+        values.insert("resolution_height", window.height.to_string());
+    }
 
-    let templates = arguments::templates(info, platform, options.memory)?;
+    let templates = arguments::templates(info, platform, options.memory, options.window)?;
     create_natives_subdirectories(&templates.jvm, &natives_dir)?;
 
     let logging = info.logging.as_ref();
@@ -262,6 +276,7 @@ mod tests {
             data_dir,
             memory: None,
             jvm_arguments: Vec::new(),
+            window: None,
         };
         let id = VersionId::new("1.0").unwrap();
         prepare(&id, &version(), &Platform::target(), session, &options).unwrap()

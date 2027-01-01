@@ -59,6 +59,12 @@ impl<F: Fetch> MetadataStore<F> {
         })
     }
 
+    /// The manifest saved by the last successful download, without using the
+    /// network.
+    pub fn cached_manifest(&self) -> Option<VersionManifest> {
+        read_cached_manifest(&self.data_dir.join(MANIFEST_FILE))
+    }
+
     /// The version JSON of `id`, which must be listed in `manifest`.
     ///
     /// A cached copy is reused while its SHA1 matches the manifest.

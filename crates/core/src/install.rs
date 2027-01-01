@@ -9,6 +9,7 @@ use crate::assets::{AssetIndexFile, object_url};
 use crate::download::{DownloadOptions, FileTask, Progress, Summary, Tracker, download_all};
 use crate::error::{Error, Result};
 use crate::fetch::{FetchStream, HttpFetcher};
+use crate::files::write_atomic;
 use crate::libraries;
 use crate::paths;
 use crate::rules::Platform;
@@ -60,6 +61,14 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
             size: index.size,
         };
 
+        // Present until the end, so that a download which was cancelled or
+        // failed does not look installed.
+        let marker = incomplete_marker(&self.data_dir, id);
+        write_atomic(&marker, b"").map_err(|source| Error::Io {
+            path: marker.clone(),
+            source,
+        })?;
+
         // The index comes first: it names the rest of the files.
         let silent = Arc::new(Tracker::new(Progress::default(), |_| {}));
         let mut summary = download_all(
@@ -81,6 +90,10 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
         };
         let tracker = Arc::new(Tracker::new(start, progress));
         summary.add(download_all(&self.fetcher, files, &self.options, &tracker).await?);
+        fs::remove_file(&marker).map_err(|source| Error::Io {
+            path: marker,
+            source,
+        })?;
         Ok(summary)
     }
 
@@ -158,6 +171,12 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
 /// The directory of one version.
 pub(crate) fn version_dir(data_dir: &Path, id: &VersionId) -> PathBuf {
     data_dir.join("versions").join(id.as_str())
+}
+
+/// Exists while `id` is not fully downloaded. It is kept outside `versions/`,
+/// which only holds game files.
+pub(crate) fn incomplete_marker(data_dir: &Path, id: &VersionId) -> PathBuf {
+    data_dir.join("incomplete").join(id.as_str())
 }
 
 pub(crate) fn client_jar(data_dir: &Path, id: &VersionId) -> PathBuf {

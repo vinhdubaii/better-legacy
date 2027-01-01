@@ -1,7 +1,9 @@
 //! Runs the game and passes its output through.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Command, ExitStatus, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 use crate::error::{Error, Result};
@@ -17,18 +19,26 @@ const MAX_COMMAND_LINE: usize = 32_767;
 /// These add the user's own options to any Java.
 const JAVA_OPTION_VARIABLES: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
 
-/// Starts the game and waits for it to exit, copying what it prints to `out`
-/// and `err` as it arrives, without `secret`.
-pub fn run(
-    command: &LaunchCommand,
-    secret: &str,
-    out: impl Write + Send,
-    err: impl Write + Send,
-) -> Result<ExitStatus> {
-    let failed = |error: io::Error| Error::JavaFailed {
-        path: command.java.clone(),
-        reason: error.to_string(),
-    };
+/// Which output of the game a line came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Out,
+    Err,
+}
+
+/// A game that has been started.
+pub struct Game {
+    child: Child,
+    java: PathBuf,
+    /// Removed from everything the game prints.
+    secret: String,
+}
+
+/// Starts the game. Call [`Game::wait`] right away: the game stops if nobody
+/// reads what it prints.
+///
+/// Use `javaw.exe` as the command's Java to avoid a console window.
+pub fn start(command: &LaunchCommand, secret: &str) -> Result<Game> {
     let mut process = Command::new(&command.java);
     process
         .args(&command.arguments)
@@ -38,23 +48,68 @@ pub fn run(
     for name in JAVA_OPTION_VARIABLES {
         process.env_remove(name);
     }
-    let mut child = process.spawn().map_err(failed)?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    thread::scope(|scope| {
-        if let Some(stdout) = stdout {
-            scope.spawn(move || forward(stdout, out, secret));
-        }
-        if let Some(stderr) = stderr {
-            scope.spawn(move || forward(stderr, err, secret));
-        }
-    });
-    child.wait().map_err(failed)
+    let child = process.spawn().map_err(java_failed(&command.java))?;
+    Ok(Game {
+        child,
+        java: command.java.clone(),
+        secret: secret.to_owned(),
+    })
 }
 
-/// Copies `from` to `to` line by line until it ends.
-fn forward(from: impl Read, mut to: impl Write, secret: &str) {
+impl Game {
+    /// Waits for the game to exit, passing each line it prints to `on_line` as
+    /// it arrives. Lines keep their line ending.
+    pub fn wait(mut self, on_line: impl Fn(Stream, &str) + Send + Sync) -> Result<ExitStatus> {
+        let stdout = self.child.stdout.take();
+        let stderr = self.child.stderr.take();
+        let (secret, on_line) = (&self.secret, &on_line);
+        thread::scope(|scope| {
+            if let Some(stdout) = stdout {
+                scope.spawn(move || {
+                    read_lines(stdout, secret, |line| on_line(Stream::Out, line));
+                });
+            }
+            if let Some(stderr) = stderr {
+                scope.spawn(move || {
+                    read_lines(stderr, secret, |line| on_line(Stream::Err, line));
+                });
+            }
+        });
+        self.child.wait().map_err(java_failed(&self.java))
+    }
+}
+
+/// Starts the game and waits for it to exit, copying what it prints to `out`
+/// and `err` as it arrives, without `secret`.
+pub fn run(
+    command: &LaunchCommand,
+    secret: &str,
+    out: impl Write + Send,
+    err: impl Write + Send,
+) -> Result<ExitStatus> {
+    let out = Mutex::new(out);
+    let err = Mutex::new(err);
+    start(command, secret)?.wait(|stream, line| match stream {
+        Stream::Out => print(&out, line),
+        Stream::Err => print(&err, line),
+    })
+}
+
+/// Keeps going if writing fails, so the game is never blocked.
+fn print(to: &Mutex<impl Write>, line: &str) {
+    let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = to.write_all(line.as_bytes()).and_then(|()| to.flush());
+}
+
+fn java_failed(java: &Path) -> impl FnOnce(io::Error) -> Error {
+    move |error| Error::JavaFailed {
+        path: java.to_path_buf(),
+        reason: error.to_string(),
+    }
+}
+
+/// Reads `from` line by line until it ends.
+fn read_lines(from: impl Read, secret: &str, mut on_line: impl FnMut(&str)) {
     let mut from = BufReader::new(from);
     let mut line = Vec::new();
     loop {
@@ -66,9 +121,7 @@ fn forward(from: impl Read, mut to: impl Write, secret: &str) {
         // Java may print in the system code page, and the Windows console
         // refuses bytes that are not UTF-8, which would drop the whole line.
         let line = redact(&line, secret.as_bytes());
-        let line = String::from_utf8_lossy(&line);
-        // Keep reading if writing fails, so the game is never blocked.
-        let _ = to.write_all(line.as_bytes()).and_then(|()| to.flush());
+        on_line(&String::from_utf8_lossy(&line));
     }
 }
 
@@ -141,9 +194,9 @@ mod tests {
     use super::*;
 
     fn forwarded(input: &str, secret: &str) -> String {
-        let mut output = Vec::new();
-        forward(input.as_bytes(), &mut output, secret);
-        String::from_utf8(output).unwrap()
+        let mut output = String::new();
+        read_lines(input.as_bytes(), secret, |line| output.push_str(line));
+        output
     }
 
     #[test]
@@ -163,12 +216,12 @@ mod tests {
 
     #[test]
     fn output_that_is_not_utf8_is_still_printed() {
-        let mut output = Vec::new();
+        let mut output = String::new();
 
         // "Cafe" with the e acute of Windows code page 1252.
-        forward(&b"Caf\xe9\n"[..], &mut output, "0");
+        read_lines(&b"Caf\xe9\n"[..], "0", |line| output.push_str(line));
 
-        assert_eq!(String::from_utf8(output).unwrap(), "Caf\u{fffd}\n");
+        assert_eq!(output, "Caf\u{fffd}\n");
     }
 
     #[test]

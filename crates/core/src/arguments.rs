@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
+use crate::launch::GameWindow;
 use crate::rules::{Platform, allows};
 use crate::version::{Argument, VersionInfo};
 
@@ -51,13 +52,18 @@ pub(crate) struct Templates<'a> {
 }
 
 /// `memory` is the heap limit the user asked for, which replaces the version's.
+/// With a `window`, the caller must provide the two resolution values.
 pub(crate) fn templates<'a>(
     info: &'a VersionInfo,
     platform: &Platform,
     memory: Option<u32>,
+    window: Option<GameWindow>,
 ) -> Result<Templates<'a>> {
-    // No features are enabled: no demo mode, window size or quick play.
-    let features = BTreeSet::new();
+    // The only feature used: no demo mode or quick play.
+    let mut features = BTreeSet::new();
+    if window.is_some() {
+        features.insert("has_custom_resolution");
+    }
     let applying = |arguments: &'a [Argument]| -> Vec<&'a str> {
         arguments
             .iter()
@@ -67,7 +73,7 @@ pub(crate) fn templates<'a>(
             .collect()
     };
 
-    let (mut jvm, version_jvm, game) = match (&info.arguments, &info.minecraft_arguments) {
+    let (mut jvm, version_jvm, mut game) = match (&info.arguments, &info.minecraft_arguments) {
         (Some(arguments), _) => (
             applying(&arguments.default_user_jvm),
             applying(&arguments.jvm),
@@ -86,6 +92,16 @@ pub(crate) fn templates<'a>(
         }
     };
 
+    if let Some(window) = window {
+        // Old versions have no conditional arguments to ask for it.
+        if info.arguments.is_none() {
+            game.extend(["--width", "${resolution_width}"]);
+            game.extend(["--height", "${resolution_height}"]);
+        }
+        if window.fullscreen {
+            game.push("--fullscreen");
+        }
+    }
     if memory.is_some() {
         jvm.retain(|argument| !argument.starts_with("-Xmx") && !argument.starts_with("-Xms"));
     }
@@ -171,7 +187,7 @@ mod tests {
 
     fn command(info: &VersionInfo, os_version: &str, memory: Option<u32>) -> Vec<String> {
         assemble(Parts {
-            templates: templates(info, &windows(os_version), memory).unwrap(),
+            templates: templates(info, &windows(os_version), memory, None).unwrap(),
             values: &values(),
             logging: None,
             memory,
@@ -274,12 +290,41 @@ mod tests {
     }
 
     #[test]
+    fn a_window_size_is_passed_to_new_and_old_versions() {
+        let window = Some(GameWindow {
+            width: 1280,
+            height: 720,
+            fullscreen: true,
+        });
+        let new = new_style();
+        let new = templates(&new, &windows("10.0"), None, window).unwrap();
+        assert!(
+            new.game
+                .ends_with(&["--width", "${resolution_width}", "--fullscreen"])
+        );
+
+        let old = version(serde_json::json!({ "minecraftArguments": "--demo" }));
+        let old = templates(&old, &windows("10.0"), None, window).unwrap();
+        assert_eq!(
+            old.game,
+            [
+                "--demo",
+                "--width",
+                "${resolution_width}",
+                "--height",
+                "${resolution_height}",
+                "--fullscreen"
+            ]
+        );
+    }
+
+    #[test]
     fn logging_and_extra_arguments_come_before_the_main_class() {
         let info = version(serde_json::json!({ "minecraftArguments": "--demo" }));
         let extra = ["-javaagent:C:\\a b\\agent.jar=${classpath}".to_owned()];
 
         let arguments = assemble(Parts {
-            templates: templates(&info, &windows("10.0"), None).unwrap(),
+            templates: templates(&info, &windows("10.0"), None, None).unwrap(),
             values: &values(),
             logging: Some(("-Dlog4j.configurationFile=${path}", "C:\\a b\\log.xml")),
             memory: None,
@@ -320,6 +365,6 @@ mod tests {
     fn a_version_without_arguments_is_an_error() {
         let info = version(serde_json::json!({}));
 
-        assert!(templates(&info, &windows("10.0"), None).is_err());
+        assert!(templates(&info, &windows("10.0"), None, None).is_err());
     }
 }

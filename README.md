@@ -6,26 +6,54 @@ A lightweight Minecraft: Java Edition launcher written in Rust.
 
 ## Status
 
-Phase 4: it reads version metadata, downloads game files, installs the Java
-runtime a version asks for and starts the game. **Account login is not available
-yet**, so release builds cannot start the game. Only development builds can, with
-an offline placeholder (see [Launching](#launching)). Launching has not been
-verified with a real game yet.
+Phase 5: there is a window as well as a command line tool. Both read version
+metadata, download game files, install the Java runtime a version asks for and
+start the game. **Account login is not available yet**, so release builds cannot
+start the game. Only development builds can, with an offline placeholder.
+The window has not been tried on Windows with a real game yet.
 
-## Usage
+| Program | What it is |
+| --- | --- |
+| `better-legacy.exe` | The launcher window |
+| `better-legacy-cli.exe` | The same work from a terminal, see [Command line](#command-line) |
+
+## The window
+
+Choose a version and press **Install and play** (release builds: **Install**).
+The buttons below it send feedback, open the game folder, refresh the version
+list and open the menu with preferences, versions and accounts.
+
+- **Accounts:** development builds offer "Offline (development)". Release builds
+  have no account yet, so Play is disabled.
+- **Preferences:** game folder, window size, fullscreen, which versions are
+  listed and the largest heap. Nothing changes until Save.
+- **Manage versions:** download a version without playing, or delete its folder.
+  Libraries, assets, Java and worlds are never deleted.
+- **Old releases** are those before 1.7.10. Old alpha and beta versions are not
+  listed, because they cannot be installed yet.
+
+Settings are saved in `launcher.json` in the data directory. The output of the
+last game is in `logs/game.log`, with Mojang's XML log events turned into
+readable lines and times in UTC. Closing the launcher leaves the game running,
+but ends that log. Start with `--data-dir <path>` to use another data directory.
+
+The background is `crates/app/assets/background.jpg`, embedded when building. A
+gradient is drawn if there is none.
+
+## Command line
 
 ```
-better-legacy list                  # releases
-better-legacy list --all            # plus snapshots, old alpha and beta
-better-legacy info latest           # latest release
-better-legacy info <id>
-better-legacy download latest       # everything a version needs, including Java
-better-legacy download <id> --force # download valid files again
-better-legacy java latest           # install its Java runtime and run java -version
-better-legacy java <id>
-better-legacy launch latest --username <name>
-better-legacy launch <id> --username <name> --memory 4096 --game-dir <path>
-better-legacy launch <id> --username <name> --dry-run
+better-legacy-cli list                  # releases
+better-legacy-cli list --all            # plus snapshots, old alpha and beta
+better-legacy-cli info latest           # latest release
+better-legacy-cli info <id>
+better-legacy-cli download latest       # everything a version needs, including Java
+better-legacy-cli download <id> --force # download valid files again
+better-legacy-cli java latest           # install its Java runtime and run java -version
+better-legacy-cli java <id>
+better-legacy-cli launch latest --username <name>
+better-legacy-cli launch <id> --username <name> --memory 4096 --game-dir <path>
+better-legacy-cli launch <id> --username <name> --dry-run
 ```
 
 Everything is kept in `%APPDATA%\better-legacy`. Use `--data-dir <path>` to
@@ -37,6 +65,7 @@ runtime release are used and a warning is printed.
 ```
 versions/<id>/<id>.json and <id>.jar
 libraries/
+incomplete/<id>                             a download that did not finish
 assets/indexes/, assets/objects/, assets/log_configs/
 runtimes/<component>/<platform>/            the Java runtime
 runtimes/<component>/<platform>.json        its file manifest
@@ -65,7 +94,7 @@ that the new release no longer lists are left in place.
 
 ## Launching
 
-`launch` checks the game files and Java, downloading only what is missing, then
+In the command line tool, `launch` checks the game files and Java, downloading only what is missing, then
 starts the game and passes its output through. It works offline once a version
 has been downloaded. If Mojang has published a newer Java runtime, it is
 installed first.
@@ -93,6 +122,7 @@ Needs a current stable Rust toolchain. On Windows, also the MSVC build tools.
 
 ```
 cargo test
+cargo test --release -p better-legacy-core
 cargo build --release
 ```
 

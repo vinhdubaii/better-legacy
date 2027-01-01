@@ -1,0 +1,81 @@
+//! The steps between choosing a version and starting it.
+
+use std::sync::Arc;
+
+use crate::download::Progress;
+use crate::error::{Error, Result};
+use crate::fetch::{Fetch, FetchStream};
+use crate::install::Installer;
+use crate::java::JavaRuntime;
+use crate::manifest::VersionManifest;
+use crate::store::MetadataStore;
+use crate::version::VersionInfo;
+use crate::version_id::VersionId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Metadata,
+    GameFiles,
+    Java,
+    /// Unpacking natives and starting the process. Reported by the caller.
+    Starting,
+}
+
+/// News from [`install_version`].
+#[derive(Debug)]
+pub enum Update {
+    Stage(Stage),
+    /// Of the current stage. Called very often.
+    Progress(Progress),
+    /// Something that did not stop the work: the Java runtime could not be
+    /// checked for a newer release.
+    Warning(Error),
+}
+
+/// A version that is ready to start.
+#[derive(Debug)]
+pub struct Ready {
+    pub info: VersionInfo,
+    pub java: JavaRuntime,
+}
+
+/// Fetches the metadata of `id`, then makes its game files and Java runtime
+/// present and correct.
+///
+/// Dropping the future cancels it: downloads stop and their temporary files are
+/// removed. The version then counts as incomplete until this succeeds.
+pub async fn install_version<F>(
+    store: &MetadataStore<F>,
+    installer: &Installer<F>,
+    manifest: &VersionManifest,
+    id: &VersionId,
+    on_update: impl Fn(Update) + Send + Sync + 'static,
+) -> Result<Ready>
+where
+    F: Fetch + FetchStream + Send + Sync + 'static,
+{
+    let on_update = Arc::new(on_update);
+    let progress = || {
+        let on_update = Arc::clone(&on_update);
+        move |progress| on_update(Update::Progress(progress))
+    };
+
+    on_update(Update::Stage(Stage::Metadata));
+    let info = store.version(manifest, id.as_str()).await?;
+
+    on_update(Update::Stage(Stage::GameFiles));
+    installer.install(id, &info, progress()).await?;
+
+    on_update(Update::Stage(Stage::Java));
+    let java = installer
+        .install_java(info.java_version.as_ref(), progress())
+        .await?;
+    if let Some(reason) = java.stale_reason {
+        on_update(Update::Warning(reason));
+    }
+
+    Ok(Ready {
+        info,
+        java: java.runtime,
+    })
+}

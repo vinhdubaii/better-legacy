@@ -6,7 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 better-legacy-core.workspace = true
-clap.workspace = true
-tokio.workspace = true
+eframe.workspace = true
+image.workspace = true
+rfd.workspace = true
+tokio = { workspace = true, features = ["sync"] }

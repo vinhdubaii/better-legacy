@@ -83,4 +83,7 @@ pub enum Error {
 
     #[error("cannot start the game: {0}")]
     Launch(String),
+
+    #[error("will not delete {}: {reason}", .path.display())]
+    Protected { path: PathBuf, reason: &'static str },
 }

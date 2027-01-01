@@ -1,0 +1,382 @@
+//! Everything that may block, done away from the UI thread. Results come back
+//! as [`Event`]s, and each one wakes the window.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use better_legacy_core::{
+    DownloadOptions, GameLog, GameWindow, HttpFetcher, Installer, LaunchCommand, LaunchOptions,
+    LocalVersions, MetadataStore, Platform, Result, Session, Settings, Stage, Update, VersionId,
+    VersionManifest, delete_version, install_version, local_versions, prepare, start,
+};
+use eframe::egui;
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+
+use crate::problem::Problem;
+use crate::state::{Exit, JobEvent};
+
+/// How often progress is passed on. Downloads report far more often.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// Lines of game output kept in memory, and shown after a crash.
+const LOG_LINES: usize = 500;
+const CRASH_LINES: usize = 60;
+
+pub enum Event {
+    Manifest {
+        manifest: Arc<VersionManifest>,
+        /// Set if this is a saved copy because the network failed.
+        stale: Option<Problem>,
+        /// A newer one is still being fetched.
+        checking: bool,
+    },
+    ManifestFailed(Problem),
+    Local(LocalVersions),
+    Job(u64, JobEvent),
+    Deleted(Option<Problem>),
+    FolderPicked(Option<PathBuf>),
+    SaveFailed(Problem),
+}
+
+/// Sends events to the window and wakes it.
+#[derive(Clone)]
+struct Outbox {
+    events: Sender<Event>,
+    window: egui::Context,
+}
+
+impl Outbox {
+    fn send(&self, event: Event) {
+        // Fails only while the launcher is closing.
+        let _ = self.events.send(event);
+        self.window.request_repaint();
+    }
+}
+
+/// A version to get ready, and how to start it afterwards.
+pub struct Request {
+    pub manifest: Arc<VersionManifest>,
+    pub id: VersionId,
+    pub force: bool,
+    /// `None` only installs.
+    pub launch: Option<Launch>,
+}
+
+pub struct Launch {
+    pub session: Session,
+    pub game_dir: PathBuf,
+    pub memory: Option<u32>,
+    pub window: GameWindow,
+}
+
+pub struct Worker {
+    /// Taken only on drop.
+    runtime: Option<Runtime>,
+    outbox: Outbox,
+    data_dir: PathBuf,
+    fetcher: HttpFetcher,
+    saver: Saver,
+}
+
+impl Worker {
+    pub fn new(
+        data_dir: PathBuf,
+        fetcher: HttpFetcher,
+        window: egui::Context,
+    ) -> std::io::Result<(Self, Receiver<Event>)> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let (events, received) = mpsc::channel();
+        let outbox = Outbox { events, window };
+        let worker = Self {
+            runtime: Some(runtime),
+            saver: Saver::new(data_dir.clone(), outbox.clone()),
+            outbox,
+            data_dir,
+            fetcher,
+        };
+        Ok((worker, received))
+    }
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn(task);
+        }
+    }
+
+    /// Fetches the version list. With `cached_first`, the saved copy is shown
+    /// while the network is asked.
+    pub fn load_manifest(&self, cached_first: bool) {
+        let store = MetadataStore::new(&self.data_dir, self.fetcher.clone());
+        let outbox = self.outbox.clone();
+        self.spawn(async move {
+            if cached_first && let Some(manifest) = store.cached_manifest() {
+                outbox.send(Event::Manifest {
+                    manifest: Arc::new(manifest),
+                    stale: None,
+                    checking: true,
+                });
+            }
+            let title = "Could not get the version list";
+            match store.manifest().await {
+                Ok(fetched) => outbox.send(Event::Manifest {
+                    manifest: Arc::new(fetched.manifest),
+                    stale: fetched
+                        .stale_reason
+                        .map(|reason| Problem::new(title, &reason)),
+                    checking: false,
+                }),
+                Err(error) => outbox.send(Event::ManifestFailed(Problem::new(title, &error))),
+            }
+        });
+    }
+
+    /// Looks for installed versions.
+    pub fn scan(&self) {
+        let (data_dir, outbox) = (self.data_dir.clone(), self.outbox.clone());
+        self.spawn(async move { scan(data_dir, &outbox).await });
+    }
+
+    /// Starts job number `job`. Sending on the returned channel cancels it,
+    /// as long as the game has not started.
+    pub fn start_job(&self, job: u64, request: Request) -> oneshot::Sender<()> {
+        let (cancel, cancelled) = oneshot::channel();
+        let data_dir = self.data_dir.clone();
+        let fetcher = self.fetcher.clone();
+        let outbox = self.outbox.clone();
+        self.spawn(async move {
+            let id = request.id.to_string();
+            let title = match request.launch {
+                Some(_) => format!("Could not start Minecraft {id}"),
+                None => format!("Could not install Minecraft {id}"),
+            };
+            let report = {
+                let outbox = outbox.clone();
+                move |event| outbox.send(Event::Job(job, event))
+            };
+            let ready = tokio::select! {
+                // A cancel wins over a job that is done at the same moment.
+                biased;
+                Ok(()) = cancelled => None,
+                ready = get_ready(job, data_dir.clone(), fetcher, request, outbox.clone()) => {
+                    Some(ready)
+                }
+            };
+            match ready {
+                None => report(JobEvent::Cancelled),
+                Some(Err(error)) => report(JobEvent::Failed(Problem::new(title, &error))),
+                Some(Ok(None)) => report(JobEvent::Installed),
+                Some(Ok(Some((command, secret)))) => {
+                    run_game(job, &data_dir, &command, &secret, &title, &outbox);
+                }
+            }
+            scan(data_dir, &outbox).await;
+        });
+        cancel
+    }
+
+    pub fn delete(&self, id: VersionId, game_dir: PathBuf) {
+        let (data_dir, outbox) = (self.data_dir.clone(), self.outbox.clone());
+        self.spawn(async move {
+            let title = format!("Could not delete Minecraft {id}");
+            let dir = data_dir.clone();
+            let result = blocking(move || delete_version(&dir, &id, &game_dir)).await;
+            scan(data_dir, &outbox).await;
+            let problem = result.err().map(|error| Problem::new(title, &error));
+            outbox.send(Event::Deleted(problem));
+        });
+    }
+
+    /// `dialog` must have been created on the UI thread.
+    pub fn pick_folder(
+        &self,
+        dialog: impl Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+    ) {
+        let outbox = self.outbox.clone();
+        self.spawn(async move {
+            let folder = dialog.await.map(|folder| folder.path().to_owned());
+            outbox.send(Event::FolderPicked(folder));
+        });
+    }
+
+    pub fn save(&self, settings: &Settings) {
+        self.saver.save(settings.clone());
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Cancels downloads, which removes their temporary files.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let result = tokio::task::spawn_blocking(work).await;
+    result.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
+async fn scan(data_dir: PathBuf, outbox: &Outbox) {
+    let local = blocking(move || local_versions(&data_dir)).await;
+    outbox.send(Event::Local(local));
+}
+
+/// Downloads what is missing and, for a launch, builds the command and returns
+/// it with the token to hide. Dropping this cancels it.
+async fn get_ready(
+    job: u64,
+    data_dir: PathBuf,
+    fetcher: HttpFetcher,
+    request: Request,
+    outbox: Outbox,
+) -> Result<Option<(LaunchCommand, String)>> {
+    let store = MetadataStore::new(&data_dir, fetcher.clone());
+    let options = DownloadOptions {
+        force: request.force,
+        ..DownloadOptions::default()
+    };
+    let platform = Platform::target();
+    let installer = Installer::new(&data_dir, fetcher, platform.clone(), options);
+
+    let report = {
+        let outbox = outbox.clone();
+        move |event| outbox.send(Event::Job(job, event))
+    };
+    let last = Mutex::new(None::<Instant>);
+    let on_update = {
+        let report = report.clone();
+        move |update| match update {
+            Update::Stage(stage) => report(JobEvent::Stage(stage)),
+            Update::Progress(progress) => {
+                let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+                let done = progress.files_done == progress.files_total;
+                if done || last.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL) {
+                    *last = Some(Instant::now());
+                    report(JobEvent::Progress(progress));
+                }
+            }
+            // The cached Java runtime is used: nothing for the user to do.
+            Update::Warning(_) => {}
+        }
+    };
+    let ready = install_version(
+        &store,
+        &installer,
+        &request.manifest,
+        &request.id,
+        on_update,
+    )
+    .await?;
+
+    let Some(launch) = request.launch else {
+        return Ok(None);
+    };
+    report(JobEvent::Stage(Stage::Starting));
+    let options = LaunchOptions {
+        data_dir,
+        game_dir: launch.game_dir,
+        java: ready.java.javaw,
+        memory: launch.memory,
+        jvm_arguments: Vec::new(),
+        window: Some(launch.window),
+    };
+    let id = request.id;
+    blocking(move || {
+        let command = prepare(&id, &ready.info, &platform, &launch.session, &options)?;
+        Ok(Some((command, launch.session.access_token)))
+    })
+    .await
+}
+
+/// Starts the game and follows it on a thread of its own, so that closing the
+/// launcher does not wait for the game.
+fn run_game(
+    job: u64,
+    data_dir: &std::path::Path,
+    command: &LaunchCommand,
+    secret: &str,
+    title: &str,
+    outbox: &Outbox,
+) {
+    let game = match start(command, secret) {
+        Ok(game) => game,
+        Err(error) => {
+            let problem = Problem::new(title, &error);
+            outbox.send(Event::Job(job, JobEvent::Failed(problem)));
+            return;
+        }
+    };
+    outbox.send(Event::Job(job, JobEvent::Started));
+
+    let path = data_dir.join("logs").join("game.log");
+    let (outbox, title) = (outbox.clone(), title.to_owned());
+    thread::spawn(move || {
+        let log = Mutex::new(GameLog::create(path, LOG_LINES));
+        let lock = || log.lock().unwrap_or_else(PoisonError::into_inner);
+        let status = game.wait(|stream, line| lock().push(stream, line));
+        let mut log = lock();
+        log.finish();
+        let event = match status {
+            Ok(status) => JobEvent::Exited(Exit {
+                success: status.success(),
+                status: status.to_string(),
+                tail: log.tail(CRASH_LINES),
+                log: log.path().to_owned(),
+            }),
+            Err(error) => JobEvent::Failed(Problem::new(title, &error)),
+        };
+        outbox.send(Event::Job(job, event));
+    });
+}
+
+/// Writes the settings on one thread, so they are saved in order.
+struct Saver {
+    changes: Option<Sender<Settings>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Saver {
+    fn new(data_dir: PathBuf, outbox: Outbox) -> Self {
+        let (changes, received) = mpsc::channel::<Settings>();
+        let thread = thread::spawn(move || {
+            while let Ok(mut settings) = received.recv() {
+                // Only the newest matters.
+                while let Ok(newer) = received.try_recv() {
+                    settings = newer;
+                }
+                if let Err(error) = settings.save(&data_dir) {
+                    let problem = Problem::new("Could not save the settings", &error);
+                    outbox.send(Event::SaveFailed(problem));
+                }
+            }
+        });
+        Self {
+            changes: Some(changes),
+            thread: Some(thread),
+        }
+    }
+
+    fn save(&self, settings: Settings) {
+        if let Some(changes) = &self.changes {
+            let _ = changes.send(settings);
+        }
+    }
+}
+
+/// Finishes the pending save before the launcher exits.
+impl Drop for Saver {
+    fn drop(&mut self) {
+        drop(self.changes.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
