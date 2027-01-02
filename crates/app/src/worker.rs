@@ -9,10 +9,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use better_legacy_core::{
-    Account, DownloadOptions, FabricVersion, GameLog, GameWindow, HttpFetcher, Installer,
-    LaunchCommand, LaunchOptions, LocalVersions, MetadataStore, Platform, Result, Settings, Stage,
-    Update, VersionId, VersionManifest, delete_fabric, delete_version, fabric_versions,
-    install_fabric, install_version, local_versions, player, prepare, start,
+    Account, DownloadOptions, GameLog, GameWindow, HttpFetcher, Installer, LaunchCommand,
+    LaunchOptions, Loader, LocalVersions, MetadataStore, ModdedVersion, Platform, Result, Settings,
+    Stage, Update, VersionId, VersionManifest, delete_loader, delete_version, install_loader,
+    install_version, local_versions, modded_versions, player, prepare, start,
 };
 use eframe::egui;
 use tokio::runtime::Runtime;
@@ -37,11 +37,14 @@ pub enum Event {
     },
     ManifestFailed(Problem),
     /// What is on disk.
-    Local(LocalVersions, Vec<FabricVersion>),
-    /// The Minecraft versions Fabric supports, or why they are not known.
-    FabricGames(std::result::Result<Vec<String>, Problem>),
-    /// Fabric was installed or updated for the Minecraft version `game`.
-    FabricInstalled {
+    Local(LocalVersions, Vec<ModdedVersion>),
+    /// The Minecraft versions a loader supports, or why they are not known.
+    LoaderGames(Loader, std::result::Result<Vec<String>, Problem>),
+    /// The Minecraft versions NeoForge has only betas for.
+    BetaGames(Vec<String>),
+    /// A loader was installed or updated for the Minecraft version `game`.
+    LoaderInstalled {
+        loader: Loader,
         game: String,
         id: String,
     },
@@ -85,9 +88,9 @@ pub struct Request {
     pub id: VersionId,
     /// What the user is told is being worked on, after "Minecraft".
     pub name: String,
-    /// Set to install Fabric for the Minecraft version `id` first, with this
+    /// Set to install a loader for the Minecraft version `id` first, with this
     /// game folder.
-    pub fabric: Option<PathBuf>,
+    pub loader: Option<(Loader, PathBuf)>,
     pub force: bool,
     /// `None` only installs.
     pub launch: Option<Launch>,
@@ -164,19 +167,23 @@ impl Worker {
         });
     }
 
-    /// Asks which Minecraft versions Fabric supports.
-    pub fn load_fabric_games(&self) {
+    /// Asks which Minecraft versions `loader` supports.
+    pub fn load_loader_games(&self, loader: Loader) {
         let store = MetadataStore::new(&self.data_dir, self.fetcher.clone());
         let outbox = self.outbox.clone();
         self.spawn(async move {
-            // The saved list keeps Fabric listed while the network is asked.
-            if let Some(games) = store.cached_fabric_games() {
-                outbox.send(Event::FabricGames(Ok(games)));
+            // The saved list keeps the loader listed while the network is asked.
+            if let Some(games) = store.cached_loader_games(loader) {
+                outbox.send(Event::LoaderGames(loader, Ok(games)));
             }
-            let games = store.fabric_games().await.map_err(|error| {
-                Problem::new("Could not get the versions Fabric supports", &error)
+            let games = store.loader_games(loader).await.map_err(|error| {
+                let title = format!("Could not get the versions {} supports", loader.name());
+                Problem::new(title, &error)
             });
-            outbox.send(Event::FabricGames(games));
+            if loader == Loader::NeoForge {
+                outbox.send(Event::BetaGames(store.cached_neoforge_beta_games()));
+            }
+            outbox.send(Event::LoaderGames(loader, games));
         });
     }
 
@@ -195,11 +202,13 @@ impl Worker {
         let outbox = self.outbox.clone();
         self.spawn(async move {
             let name = &request.name;
-            let title = match (&request.fabric, &request.launch) {
+            let title = match (&request.loader, &request.launch) {
                 (_, Some(_)) => format!("Could not start Minecraft {name}"),
-                (Some(_), None) => {
-                    format!("Could not install Fabric for Minecraft {}", request.id)
-                }
+                (Some((loader, _)), None) => format!(
+                    "Could not install {} for Minecraft {}",
+                    loader.name(),
+                    request.id
+                ),
                 (None, None) => format!("Could not install Minecraft {name}"),
             };
             let report = {
@@ -234,11 +243,11 @@ impl Worker {
         });
     }
 
-    /// Deletes Fabric for the Minecraft version `game`.
-    pub fn delete_fabric(&self, game: String, game_dir: PathBuf) {
-        let title = format!("Could not delete Fabric {game}");
+    /// Deletes a loader for the Minecraft version `game`.
+    pub fn delete_loader(&self, loader: Loader, game: String, game_dir: PathBuf) {
+        let title = format!("Could not delete {} {game}", loader.name());
         self.remove(title, move |data_dir| {
-            delete_fabric(data_dir, &game, &game_dir)
+            delete_loader(data_dir, loader, &game, &game_dir)
         });
     }
 
@@ -334,9 +343,9 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 async fn scan(data_dir: PathBuf, outbox: &Outbox) {
-    let (local, fabric) =
-        blocking(move || (local_versions(&data_dir), fabric_versions(&data_dir))).await;
-    outbox.send(Event::Local(local, fabric));
+    let (local, modded) =
+        blocking(move || (local_versions(&data_dir), modded_versions(&data_dir))).await;
+    outbox.send(Event::Local(local, modded));
 }
 
 /// Downloads what is missing and, for a launch, builds the command and returns
@@ -378,6 +387,7 @@ async fn get_ready(
     let updates = || {
         let report = report.clone();
         let last = Mutex::new(None::<Instant>);
+        let last_line = Mutex::new(None::<Instant>);
         move |update| match update {
             Update::Stage(stage) => report(JobEvent::Stage(stage)),
             Update::Progress(progress) => {
@@ -391,21 +401,31 @@ async fn get_ready(
             // Nothing for the user to do: the cached Java runtime is used, or an
             // older loader could not be removed and is ignored.
             Update::Warning(_) => {}
+            // All of it is in the installer's log; only the newest line shows.
+            Update::Output(line) => {
+                let mut last = last_line.lock().unwrap_or_else(PoisonError::into_inner);
+                if last.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL) {
+                    *last = Some(Instant::now());
+                    report(JobEvent::Output(line));
+                }
+            }
         }
     };
     let mut id = request.id;
-    if let Some(game_dir) = &request.fabric {
-        let installed = install_fabric(
+    if let Some((loader, game_dir)) = &request.loader {
+        let installed = install_loader(
             &store,
             &installer,
             &request.manifest,
+            *loader,
             &id,
             None,
             game_dir,
             updates(),
         )
         .await?;
-        outbox.send(Event::FabricInstalled {
+        outbox.send(Event::LoaderInstalled {
+            loader: *loader,
             game: id.to_string(),
             id: installed.id.to_string(),
         });

@@ -12,8 +12,9 @@ use rpassword as _;
 use anyhow::{Context, Result};
 use better_legacy_core::{
     APP_NAME, DownloadOptions, HttpFetcher, Installer, JavaInstall, LaunchCommand, LaunchOptions,
-    MetadataStore, Platform, Player, Progress, Session, Summary, Update, VersionId, VersionInfo,
-    VersionManifest, VersionType, check_java, default_data_dir, install_fabric, prepare, run,
+    Loader, MetadataStore, Platform, Player, Progress, Session, Summary, Update, VersionId,
+    VersionInfo, VersionManifest, VersionType, check_java, default_data_dir, install_loader,
+    prepare, repair_loader, run,
 };
 #[cfg(debug_assertions)]
 use better_legacy_core::{Account, AccountKind, Accounts, Error, Settings};
@@ -63,7 +64,18 @@ enum Command {
     /// Manage the Fabric mod loader
     Fabric {
         #[command(subcommand)]
-        command: FabricCommand,
+        command: LoaderCommand,
+    },
+    /// Manage the Quilt mod loader
+    Quilt {
+        #[command(subcommand)]
+        command: LoaderCommand,
+    },
+    /// Manage the NeoForge mod loader, which keeps its own worlds and settings
+    #[command(name = "neoforge")]
+    NeoForge {
+        #[command(subcommand)]
+        command: LoaderCommand,
     },
     /// Sign in. The password is asked for, never passed as an argument
     #[cfg(debug_assertions)]
@@ -83,12 +95,12 @@ enum Command {
 }
 
 #[derive(Subcommand)]
-enum FabricCommand {
-    /// Install Fabric for a Minecraft version, or change its loader
+enum LoaderCommand {
+    /// Install the loader for a Minecraft version, or change its version
     Install {
         /// A Minecraft version, or "latest" for the latest release
         game: String,
-        /// Fabric Loader version [default: the newest stable one]
+        /// Loader version [default: the newest stable one]
         #[arg(long)]
         loader: Option<String>,
         /// Where to create the mods folder [default: <data-dir>/game]
@@ -99,7 +111,7 @@ enum FabricCommand {
 
 #[derive(clap::Args)]
 struct LaunchArgs {
-    /// A version ID, "latest" for the latest release, or an installed Fabric ID
+    /// A version ID, "latest" for the latest release, or an installed loader ID
     id: String,
     /// Player name: 1 to 16 letters, digits or underscores
     #[arg(long, required_unless_present = "account")]
@@ -148,6 +160,7 @@ async fn main() -> Result<()> {
         }
         Command::Download { id, force } => {
             let id = VersionId::new(resolve_id(&manifest, &id))?;
+            repair(fetcher.clone(), &data_dir, &store, &manifest, &id, force).await?;
             let info = store.resolve(&manifest, id.as_str()).await?;
             download(fetcher, &data_dir, &id, &info, force).await?;
         }
@@ -160,57 +173,106 @@ async fn main() -> Result<()> {
             // Fails before the downloads if this build cannot start the game.
             let player = who(&args, &data_dir, &fetcher).await?;
             let id = VersionId::new(resolve_id(&manifest, &args.id))?;
+            repair(fetcher.clone(), &data_dir, &store, &manifest, &id, false).await?;
             let info = store.resolve(&manifest, id.as_str()).await?;
             launch(fetcher, &data_dir, &id, &info, player, args).await?;
         }
-        Command::Fabric {
-            command:
-                FabricCommand::Install {
-                    game,
-                    loader,
-                    game_dir,
-                },
-        } => {
-            let game = VersionId::new(resolve_id(&manifest, &game))?;
-            let game_dir = game_dir.unwrap_or_else(|| data_dir.join("game"));
-            let installer = Installer::new(
+        Command::Fabric { command } => {
+            manage_loader(
+                Loader::Fabric,
+                command,
+                &store,
+                &manifest,
                 &data_dir,
                 fetcher,
-                Platform::target(),
-                DownloadOptions::default(),
-            );
-            eprintln!("Installing Fabric for {game}");
-            let terminal = io::stderr().is_terminal();
-            let print = progress_printer(terminal);
-            let installed = install_fabric(
-                &store,
-                &installer,
-                &manifest,
-                &game,
-                loader.as_deref(),
-                &game_dir,
-                move |update| match update {
-                    Update::Progress(progress) => print(progress),
-                    Update::Warning(reason) => {
-                        eprintln!("warning: {:#}", anyhow::Error::new(reason));
-                    }
-                    Update::Stage(_) => {}
-                },
             )
-            .await;
-            end_progress(terminal);
-            let installed = installed?;
-
-            // A path is relative to where this was typed.
-            let mods = std::path::absolute(&installed.mods_dir)?;
-            let out = &mut io::stdout().lock();
-            writeln!(out, "Installed:       {}", installed.id)?;
-            writeln!(out, "Fabric Loader:   {}", installed.loader)?;
-            writeln!(out, "Mods folder:     {}", mods.display())?;
+            .await?;
+        }
+        Command::Quilt { command } => {
+            manage_loader(
+                Loader::Quilt,
+                command,
+                &store,
+                &manifest,
+                &data_dir,
+                fetcher,
+            )
+            .await?;
+        }
+        Command::NeoForge { command } => {
+            manage_loader(
+                Loader::NeoForge,
+                command,
+                &store,
+                &manifest,
+                &data_dir,
+                fetcher,
+            )
+            .await?;
         }
         #[cfg(debug_assertions)]
         Command::Login { .. } | Command::Logout { .. } | Command::Accounts => {}
     }
+    Ok(())
+}
+
+async fn manage_loader(
+    loader: Loader,
+    command: LoaderCommand,
+    store: &MetadataStore,
+    manifest: &VersionManifest,
+    data_dir: &Path,
+    fetcher: HttpFetcher,
+) -> Result<()> {
+    let LoaderCommand::Install {
+        game,
+        loader: wanted,
+        game_dir,
+    } = command;
+    let name = loader.name();
+    let game = VersionId::new(resolve_id(manifest, &game))?;
+    let game_dir = game_dir.unwrap_or_else(|| data_dir.join("game"));
+    let installer = Installer::new(
+        data_dir,
+        fetcher,
+        Platform::target(),
+        DownloadOptions::default(),
+    );
+    eprintln!("Installing {name} for {game}");
+    let terminal = io::stderr().is_terminal();
+    let print = progress_printer(terminal);
+    let installed = install_loader(
+        store,
+        &installer,
+        manifest,
+        loader,
+        &game,
+        wanted.as_deref(),
+        &game_dir,
+        move |update| match update {
+            Update::Progress(progress) => print(progress),
+            Update::Warning(reason) => {
+                eprintln!("warning: {:#}", anyhow::Error::new(reason));
+            }
+            Update::Stage(_) => {}
+            Update::Output(line) => eprintln!("{line}"),
+        },
+    )
+    .await;
+    end_progress(terminal);
+    let installed = installed?;
+
+    // A path is relative to where this was typed.
+    let mods = std::path::absolute(&installed.mods_dir)?;
+    let out = &mut io::stdout().lock();
+    writeln!(out, "Installed:       {}", installed.id)?;
+    writeln!(
+        out,
+        "{:<17}{}",
+        format!("{name} Loader:"),
+        installed.version
+    )?;
+    writeln!(out, "Mods folder:     {}", mods.display())?;
     Ok(())
 }
 
@@ -286,6 +348,30 @@ fn resolve_id<'a>(manifest: &'a VersionManifest, id: &'a str) -> &'a str {
         "latest" => &manifest.latest.release,
         other => other,
     }
+}
+
+/// Runs the NeoForge installer again if what it built is damaged, or if
+/// downloads are forced. Does nothing for other versions.
+async fn repair(
+    fetcher: HttpFetcher,
+    data_dir: &Path,
+    store: &MetadataStore,
+    manifest: &VersionManifest,
+    id: &VersionId,
+    force: bool,
+) -> Result<()> {
+    let options = DownloadOptions {
+        force,
+        ..DownloadOptions::default()
+    };
+    let installer = Installer::new(data_dir, fetcher, Platform::target(), options);
+    repair_loader(store, &installer, manifest, id, |update| match update {
+        Update::Warning(reason) => eprintln!("warning: {:#}", anyhow::Error::new(reason)),
+        Update::Output(line) => eprintln!("{line}"),
+        Update::Stage(_) | Update::Progress(_) => {}
+    })
+    .await?;
+    Ok(())
 }
 
 async fn download(

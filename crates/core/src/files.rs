@@ -40,7 +40,7 @@ pub(crate) fn check_file(path: &Path, size: Option<u64>, sha1: &str) -> Existing
     }
 }
 
-fn file_sha1(path: &Path) -> io::Result<String> {
+pub(crate) fn file_sha1(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha1::new();
     let mut buffer = vec![0; 64 * 1024];

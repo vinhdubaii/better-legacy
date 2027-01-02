@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::fabric::Base;
+use crate::loader::{Base, Loader};
 use crate::manifest::VersionType;
 use crate::version_id::VersionId;
 
@@ -42,6 +42,15 @@ impl VersionInfo {
     /// version, the Minecraft version it is built on.
     pub(crate) fn jar_id<'a>(&'a self, id: &'a VersionId) -> &'a VersionId {
         self.base.as_ref().map_or(id, |base| &base.id)
+    }
+
+    /// The version whose client jar goes on the class path of `id`. NeoForge has
+    /// a copy under its own name.
+    pub(crate) fn class_path_jar_id<'a>(&'a self, id: &'a VersionId) -> &'a VersionId {
+        match &self.base {
+            Some(base) if base.loader != Loader::NeoForge => &base.id,
+            _ => id,
+        }
     }
 }
 

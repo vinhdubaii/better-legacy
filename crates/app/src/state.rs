@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use better_legacy_core::{
-    FabricVersion, LocalVersions, ManifestVersion, Preferences, Progress, Stage, VersionManifest,
-    VersionType, current_fabric, visible_versions,
+    Loader, LocalVersions, ManifestVersion, ModdedVersion, Preferences, Progress, Stage,
+    VersionManifest, VersionType, current_modded, neoforge_game, visible_versions,
 };
 
 use crate::problem::Problem;
@@ -40,6 +40,8 @@ pub enum Activity {
         version: String,
         stage: Stage,
         progress: Progress,
+        /// The newest line of a mod loader installer.
+        output: String,
         /// Cancel was pressed and the job has not answered yet.
         cancelling: bool,
     },
@@ -52,6 +54,8 @@ pub enum Activity {
 pub enum JobEvent {
     Stage(Stage),
     Progress(Progress),
+    /// A line a mod loader installer printed.
+    Output(String),
     /// The end of an install without a launch.
     Installed,
     Cancelled,
@@ -107,6 +111,7 @@ impl Jobs {
             version: version.to_owned(),
             stage: Stage::Metadata,
             progress: Progress::default(),
+            output: String::new(),
             cancelling: false,
         };
         Some(self.last)
@@ -132,6 +137,7 @@ impl Jobs {
                     job: current,
                     stage,
                     progress,
+                    output,
                     ..
                 },
                 event,
@@ -139,6 +145,11 @@ impl Jobs {
                 JobEvent::Stage(next) => {
                     *stage = next;
                     *progress = Progress::default();
+                    output.clear();
+                    None
+                }
+                JobEvent::Output(line) => {
+                    *output = line;
                     None
                 }
                 JobEvent::Progress(next) => {
@@ -171,16 +182,23 @@ impl Jobs {
     }
 }
 
-/// The Fabric version that the saved choice `id` means. A choice whose loader
+/// The loader version that the saved choice `id` means. A choice whose loader
 /// was updated elsewhere, such as by the command line tool, follows the update.
-pub fn chosen_fabric<'a>(versions: &'a [FabricVersion], id: &str) -> Option<&'a FabricVersion> {
+pub fn chosen_modded<'a>(versions: &'a [ModdedVersion], id: &str) -> Option<&'a ModdedVersion> {
     if let Some(version) = versions.iter().find(|version| version.id == id) {
         return Some(version);
     }
-    let rest = id.strip_prefix("fabric-loader-")?;
-    current_fabric(versions).into_iter().find(|version| {
-        rest.strip_suffix(version.game.as_str())
-            .is_some_and(|loader| loader.ends_with('-'))
+    let loader = Loader::of_id(id)?;
+    let rest = id.strip_prefix(loader.id_prefix())?;
+    current_modded(versions).into_iter().find(|version| {
+        version.loader == loader
+            && match loader {
+                // Its ID does not name the Minecraft version.
+                Loader::NeoForge => neoforge_game(rest).as_ref() == Some(&version.game),
+                Loader::Fabric | Loader::Quilt => rest
+                    .strip_suffix(version.game.as_str())
+                    .is_some_and(|version| version.ends_with('-')),
+            }
     })
 }
 
@@ -192,7 +210,7 @@ pub const NEW_FABRIC: &str = "fabric:";
 #[derive(Debug, Clone, Copy)]
 pub enum Selected<'a> {
     Vanilla(&'a ManifestVersion),
-    Fabric(&'a FabricVersion),
+    Modded(&'a ModdedVersion),
     /// Fabric for a Minecraft version it is not installed for yet.
     NewFabric(&'a ManifestVersion),
 }
@@ -202,17 +220,17 @@ impl<'a> Selected<'a> {
     pub fn id(self) -> String {
         match self {
             Self::Vanilla(version) => version.id.clone(),
-            Self::Fabric(version) => version.id.clone(),
+            Self::Modded(version) => version.id.clone(),
             Self::NewFabric(version) => format!("{NEW_FABRIC}{}", version.id),
         }
     }
 
-    /// The Minecraft version, if this is Fabric.
-    pub fn fabric_game(self) -> Option<&'a str> {
+    /// The loader and the Minecraft version, if this is not vanilla.
+    pub fn loader_game(self) -> Option<(Loader, &'a str)> {
         match self {
             Self::Vanilla(_) => None,
-            Self::Fabric(version) => Some(&version.game),
-            Self::NewFabric(version) => Some(&version.id),
+            Self::Modded(version) => Some((version.loader, &version.game)),
+            Self::NewFabric(version) => Some((Loader::Fabric, &version.id)),
         }
     }
 }
@@ -220,26 +238,32 @@ impl<'a> Selected<'a> {
 /// What the saved choice `id` means now, if it still means something.
 pub fn chosen_version<'a>(
     manifest: &'a VersionManifest,
-    fabric: &'a [FabricVersion],
+    modded: &'a [ModdedVersion],
     id: &str,
 ) -> Option<Selected<'a>> {
     if let Some(game) = id.strip_prefix(NEW_FABRIC) {
         // It may have been installed since.
-        let mut versions = current_fabric(fabric).into_iter();
-        return match versions.find(|version| version.game == game) {
-            Some(version) => Some(Selected::Fabric(version)),
+        let mut versions = current_modded(modded).into_iter();
+        return match versions
+            .find(|version| version.loader == Loader::Fabric && version.game == game)
+        {
+            Some(version) => Some(Selected::Modded(version)),
             None => manifest.find(game).map(Selected::NewFabric),
         };
     }
-    chosen_fabric(fabric, id)
-        .map(Selected::Fabric)
+    chosen_modded(modded, id)
+        .map(Selected::Modded)
         .or_else(|| manifest.find(id).map(Selected::Vanilla))
-        .or_else(|| vanilla_of_fabric(manifest, id).map(Selected::Vanilla))
+        .or_else(|| vanilla_of(manifest, id).map(Selected::Vanilla))
 }
 
-/// The Minecraft version of a Fabric choice whose Fabric version is gone.
-fn vanilla_of_fabric<'a>(manifest: &'a VersionManifest, id: &str) -> Option<&'a ManifestVersion> {
-    let rest = id.strip_prefix("fabric-loader-")?;
+/// The Minecraft version of a loader choice whose loader version is gone.
+fn vanilla_of<'a>(manifest: &'a VersionManifest, id: &str) -> Option<&'a ManifestVersion> {
+    let loader = Loader::of_id(id)?;
+    let rest = id.strip_prefix(loader.id_prefix())?;
+    if loader == Loader::NeoForge {
+        return manifest.find(&neoforge_game(rest)?);
+    }
     // Both the loader and the Minecraft version may contain `-`, so the longest
     // listed version the ID ends with is the one.
     manifest
@@ -252,16 +276,17 @@ fn vanilla_of_fabric<'a>(manifest: &'a VersionManifest, id: &str) -> Option<&'a 
         .max_by_key(|version| version.id.len())
 }
 
-/// The versions to choose from, newest first, with Fabric directly above the
-/// Minecraft version it is for, as in Legacy Launcher.
+/// The versions to choose from, newest first, with the loaders directly above
+/// the Minecraft version they are for, as in Legacy Launcher.
 ///
-/// Fabric is offered for every listed release in `supported`, and an installed
-/// Fabric version is listed whether or not its Minecraft version is.
+/// Fabric is offered for every listed release in `supported`; other loaders are
+/// listed only once installed, and are installed from Manage versions. An
+/// installed loader is listed whether or not its Minecraft version is.
 pub fn version_list<'a>(
     manifest: &'a VersionManifest,
     preferences: &Preferences,
     local: &LocalVersions,
-    fabric: &'a [FabricVersion],
+    modded: &'a [ModdedVersion],
     supported: &[String],
 ) -> Vec<Selected<'a>> {
     let visible: HashSet<&str> = visible_versions(manifest, preferences, local)
@@ -269,7 +294,7 @@ pub fn version_list<'a>(
         .map(|version| version.id.as_str())
         .collect();
     let mut installed = if preferences.modified {
-        current_fabric(fabric)
+        current_modded(modded)
     } else {
         Vec::new()
     };
@@ -278,21 +303,26 @@ pub fn version_list<'a>(
     let mut list = Vec::new();
     for version in &manifest.versions {
         let shown = visible.contains(version.id.as_str());
-        if let Some(index) = installed.iter().position(|known| known.game == version.id) {
-            list.push(Selected::Fabric(installed.remove(index)));
-        } else if offer
+        // Already in the order of the loaders.
+        let (here, elsewhere): (Vec<_>, Vec<_>) = installed
+            .into_iter()
+            .partition(|known| known.game == version.id);
+        installed = elsewhere;
+        if offer
             && shown
             && version.kind == VersionType::Release
+            && !here.iter().any(|known| known.loader == Loader::Fabric)
             && supported.contains(&version.id)
         {
             list.push(Selected::NewFabric(version));
         }
+        list.extend(here.into_iter().map(Selected::Modded));
         if shown {
             list.push(Selected::Vanilla(version));
         }
     }
-    // Fabric for versions that are no longer in the manifest.
-    list.extend(installed.into_iter().map(Selected::Fabric));
+    // Loaders for versions that are no longer in the manifest.
+    list.extend(installed.into_iter().map(Selected::Modded));
     list
 }
 
@@ -460,14 +490,15 @@ mod tests {
 
     #[test]
     fn a_saved_fabric_choice_follows_a_new_loader() {
-        let version = |loader: &str, game: &str| FabricVersion {
+        let version = |loader: &str, game: &str| ModdedVersion {
+            loader: Loader::Fabric,
             id: format!("fabric-loader-{loader}-{game}"),
             game: game.to_owned(),
-            loader: loader.to_owned(),
+            version: loader.to_owned(),
             state: better_legacy_core::LocalVersion::Installed,
         };
         let versions = [version("0.20.1", "1.20.1"), version("0.20.1", "26.4.1")];
-        let game = |id| chosen_fabric(&versions, id).map(|version| version.game.as_str());
+        let game = |id| chosen_modded(&versions, id).map(|version| version.game.as_str());
 
         assert_eq!(game("fabric-loader-0.20.1-26.4.1"), Some("26.4.1"));
         assert_eq!(game("fabric-loader-0.19.0-1.20.1"), Some("1.20.1"));
@@ -494,11 +525,12 @@ mod tests {
         .unwrap()
     }
 
-    fn installed_fabric(game: &str) -> FabricVersion {
-        FabricVersion {
+    fn installed_fabric(game: &str) -> ModdedVersion {
+        ModdedVersion {
+            loader: Loader::Fabric,
             id: format!("fabric-loader-0.20.1-{game}"),
             game: game.to_owned(),
-            loader: "0.20.1".to_owned(),
+            version: "0.20.1".to_owned(),
             state: better_legacy_core::LocalVersion::Installed,
         }
     }
@@ -510,7 +542,7 @@ mod tests {
             .to_vec()
     }
 
-    fn names(preferences: &Preferences, fabric: &[FabricVersion]) -> Vec<String> {
+    fn names(preferences: &Preferences, fabric: &[ModdedVersion]) -> Vec<String> {
         let manifest = manifest();
         let local = LocalVersions::new();
         version_list(&manifest, preferences, &local, fabric, &supported())
@@ -544,6 +576,50 @@ mod tests {
     }
 
     #[test]
+    fn other_loaders_are_listed_only_once_installed() {
+        let quilt = ModdedVersion {
+            loader: Loader::Quilt,
+            id: "quilt-loader-0.30.2-26.4".to_owned(),
+            ..installed_fabric("26.4")
+        };
+        let list = names(&Preferences::default(), &[quilt]);
+
+        assert_eq!(
+            list[..4],
+            [
+                "fabric:26.4.1",
+                "26.4.1",
+                "fabric:26.4",
+                "quilt-loader-0.30.2-26.4"
+            ]
+        );
+        assert_eq!(list.iter().filter(|id| id.starts_with("quilt")).count(), 1);
+    }
+
+    #[test]
+    fn a_neoforge_choice_follows_updates_and_deletion() {
+        let manifest = manifest();
+        let neoforge = ModdedVersion {
+            loader: Loader::NeoForge,
+            id: "neoforge-26.4.1.9-beta".to_owned(),
+            version: "26.4.1.9-beta".to_owned(),
+            ..installed_fabric("26.4.1")
+        };
+        let chosen = |modded: &[ModdedVersion], id: &str| {
+            chosen_version(&manifest, modded, id).map(Selected::id)
+        };
+
+        assert_eq!(
+            chosen(std::slice::from_ref(&neoforge), "neoforge-26.4.1.3-beta"),
+            Some(neoforge.id.clone())
+        );
+        assert_eq!(
+            chosen(&[], "neoforge-26.4.1.3-beta"),
+            Some("26.4.1".to_owned())
+        );
+    }
+
+    #[test]
     fn the_preferences_hide_fabric_or_what_is_not_installed() {
         let fabric = [installed_fabric("26.4")];
         let hidden = Preferences {
@@ -565,7 +641,7 @@ mod tests {
     #[test]
     fn a_choice_of_new_fabric_becomes_the_installed_one() {
         let manifest = manifest();
-        let chosen = |fabric: &[FabricVersion], id: &str| {
+        let chosen = |fabric: &[ModdedVersion], id: &str| {
             chosen_version(&manifest, fabric, id).map(Selected::id)
         };
 

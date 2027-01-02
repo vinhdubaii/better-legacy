@@ -1,5 +1,6 @@
 //! The state behind the window and what the buttons do.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use better_legacy_core::{
-    Account, FabricVersion, GameWindow, HttpFetcher, LocalVersion, LocalVersions, Settings,
+    Account, GameWindow, HttpFetcher, Loader, LocalVersion, LocalVersions, ModdedVersion, Settings,
     VersionId, VersionManifest,
 };
 use eframe::egui;
@@ -31,8 +32,8 @@ pub enum Dialog {
     Failed(Problem),
     Crashed(Exit),
     ConfirmDelete(VersionId),
-    /// Fabric for this Minecraft version.
-    ConfirmDeleteFabric(String),
+    /// A mod loader for this Minecraft version.
+    ConfirmDeleteLoader(Loader, String),
 }
 
 /// The Ely.by sign-in form. The password is wiped when it is dropped.
@@ -89,11 +90,15 @@ pub struct App {
     /// Why the list is missing or may be out of date.
     pub list_problem: Option<Problem>,
     pub local: LocalVersions,
-    /// The Fabric versions on disk.
-    pub fabric: Vec<FabricVersion>,
-    /// What Fabric supports, once asked.
-    pub fabric_games: Option<std::result::Result<Vec<String>, Problem>>,
-    loading_fabric_games: bool,
+    /// The mod loader versions on disk.
+    pub modded: Vec<ModdedVersion>,
+    /// What each loader supports, once asked.
+    pub loader_games: BTreeMap<Loader, std::result::Result<Vec<String>, Problem>>,
+    loading_games: BTreeSet<Loader>,
+    /// The Minecraft versions NeoForge has only betas for.
+    pub beta_games: Vec<String>,
+    /// The loader that Manage versions would install.
+    pub loader_choice: Loader,
     pub force_update: bool,
     pub screen: Screen,
     pub draft: Draft,
@@ -126,7 +131,9 @@ impl App {
         worker.scan();
         worker.load_manifest(true);
         // The version list offers Fabric for the versions it supports.
-        worker.load_fabric_games();
+        for loader in Loader::ALL {
+            worker.load_loader_games(loader);
+        }
         let draft = Draft::new(&settings.preferences, &data_dir.join("game"));
         Ok(Self {
             data_dir,
@@ -139,9 +146,11 @@ impl App {
             checking: true,
             list_problem: None,
             local: LocalVersions::new(),
-            fabric: Vec::new(),
-            fabric_games: None,
-            loading_fabric_games: true,
+            modded: Vec::new(),
+            loader_games: BTreeMap::new(),
+            loading_games: BTreeSet::from(Loader::ALL),
+            beta_games: Vec::new(),
+            loader_choice: Loader::Fabric,
             force_update: false,
             screen: Screen::Home,
             draft,
@@ -181,18 +190,21 @@ impl App {
                     }
                     self.list_problem = Some(problem);
                 }
-                Event::Local(local, fabric) => {
+                Event::Local(local, modded) => {
                     self.local = local;
-                    self.fabric = fabric;
+                    self.modded = modded;
                 }
-                Event::FabricGames(games) => {
-                    self.loading_fabric_games = false;
+                Event::LoaderGames(loader, games) => {
+                    self.loading_games.remove(&loader);
                     // A list that arrived once is better than a later failure.
-                    if games.is_ok() || !matches!(self.fabric_games, Some(Ok(_))) {
-                        self.fabric_games = Some(games);
+                    if games.is_ok() || !matches!(self.loader_games.get(&loader), Some(Ok(_))) {
+                        self.loader_games.insert(loader, games);
                     }
                 }
-                Event::FabricInstalled { game, id } => self.fabric_installed(&game, id),
+                Event::BetaGames(games) => self.beta_games = games,
+                Event::LoaderInstalled { loader, game, id } => {
+                    self.loader_installed(loader, &game, id);
+                }
                 Event::Job(job, event) => {
                     match self.jobs.apply(job, event) {
                         Some(Notice::Failed(problem)) => {
@@ -258,7 +270,7 @@ impl App {
         let manifest = self.manifest.as_ref()?;
         let chosen = self.settings.version.as_deref();
         chosen
-            .and_then(|id| chosen_version(manifest, &self.fabric, id))
+            .and_then(|id| chosen_version(manifest, &self.modded, id))
             .or_else(|| {
                 manifest
                     .find(&manifest.latest.release)
@@ -271,12 +283,12 @@ impl App {
         let Some(manifest) = &self.manifest else {
             return Vec::new();
         };
-        let supported = match &self.fabric_games {
+        let supported = match self.loader_games.get(&Loader::Fabric) {
             Some(Ok(games)) => games.as_slice(),
             _ => &[],
         };
         let preferences = &self.settings.preferences;
-        version_list(manifest, preferences, &self.local, &self.fabric, supported)
+        version_list(manifest, preferences, &self.local, &self.modded, supported)
     }
 
     /// Why Fabric is missing from the version list, if that matters: there is no
@@ -284,20 +296,19 @@ impl App {
     pub fn fabric_problem(&self) -> Option<&Problem> {
         let preferences = &self.settings.preferences;
         let offered = preferences.modified && !preferences.only_installed;
-        match &self.fabric_games {
+        match self.loader_games.get(&Loader::Fabric) {
             Some(Err(problem)) if offered => Some(problem),
             _ => None,
         }
     }
 
-    /// Keeps the choice on Fabric when its loader, and so its ID, changed.
-    fn fabric_installed(&mut self, game: &str, id: String) {
+    /// Keeps the choice on the loader when its version, and so its ID, changed.
+    fn loader_installed(&mut self, loader: Loader, game: &str, id: String) {
         let replaced = |chosen: &str| {
-            chosen.strip_prefix(NEW_FABRIC) == Some(game)
-                || self
-                    .fabric
-                    .iter()
-                    .any(|old| old.id == chosen && old.game == game && old.id != id)
+            (loader == Loader::Fabric && chosen.strip_prefix(NEW_FABRIC) == Some(game))
+                || self.modded.iter().any(|old| {
+                    old.id == chosen && old.loader == loader && old.game == game && old.id != id
+                })
         };
         if self.settings.version.as_deref().is_some_and(replaced) {
             self.settings.version = Some(id.clone());
@@ -327,18 +338,20 @@ impl App {
             self.ely_form = None;
         }
         self.screen = screen;
-        if screen == Screen::Versions && !matches!(self.fabric_games, Some(Ok(_))) {
-            self.load_fabric_games();
+        if screen == Screen::Versions {
+            self.load_loader_games();
         }
     }
 
-    fn load_fabric_games(&mut self) {
-        if !self.loading_fabric_games {
-            self.loading_fabric_games = true;
-            if !matches!(self.fabric_games, Some(Ok(_))) {
-                self.fabric_games = None;
+    /// Asks again for the lists that did not arrive.
+    fn load_loader_games(&mut self) {
+        for loader in Loader::ALL {
+            if !matches!(self.loader_games.get(&loader), Some(Ok(_)))
+                && self.loading_games.insert(loader)
+            {
+                self.loader_games.remove(&loader);
+                self.worker.load_loader_games(loader);
             }
-            self.worker.load_fabric_games();
         }
     }
 
@@ -346,26 +359,26 @@ impl App {
     /// every file is downloaded again.
     pub fn start(&mut self, purpose: Purpose, id: &str, force: bool) {
         if let Some(game) = id.strip_prefix(NEW_FABRIC) {
-            return self.start_fabric(purpose, game, force);
+            return self.start_loader(purpose, Loader::Fabric, game, force);
         }
-        let fabric = self.fabric.iter().find(|version| version.id == id);
-        let name = match fabric {
-            Some(version) => format!("{} with Fabric", version.game),
+        let modded = self.modded.iter().find(|version| version.id == id);
+        let name = match modded {
+            Some(version) => format!("{} with {}", version.game, version.loader.name()),
             None => id.to_owned(),
         };
         self.start_job(purpose, id, name, None, force);
     }
 
-    /// Installs Fabric for the Minecraft version `game`, or updates its loader.
-    pub fn install_fabric(&mut self, game: &str) {
-        self.start_fabric(Purpose::Install, game, false);
+    /// Installs `loader` for the Minecraft version `game`, or updates it.
+    pub fn install_loader(&mut self, loader: Loader, game: &str) {
+        self.start_loader(Purpose::Install, loader, game, false);
     }
 
-    /// Installs Fabric, and then starts it if the purpose is to play.
-    fn start_fabric(&mut self, purpose: Purpose, game: &str, force: bool) {
+    /// Installs a loader, and then starts it if the purpose is to play.
+    fn start_loader(&mut self, purpose: Purpose, loader: Loader, game: &str, force: bool) {
         let game_dir = self.settings.game_dir(&self.data_dir);
-        let name = format!("{game} with Fabric");
-        self.start_job(purpose, game, name, Some(game_dir), force);
+        let name = format!("{game} with {}", loader.name());
+        self.start_job(purpose, game, name, Some((loader, game_dir)), force);
     }
 
     fn start_job(
@@ -373,7 +386,7 @@ impl App {
         purpose: Purpose,
         id: &str,
         name: String,
-        fabric: Option<PathBuf>,
+        loader: Option<(Loader, PathBuf)>,
         force: bool,
     ) {
         let Some(manifest) = self.manifest.clone() else {
@@ -410,7 +423,7 @@ impl App {
             manifest,
             id: version,
             name,
-            fabric,
+            loader,
             force,
             launch,
         };
@@ -439,13 +452,13 @@ impl App {
         self.worker.delete(id, game_dir);
     }
 
-    pub fn delete_fabric(&mut self, game: String) {
+    pub fn delete_loader(&mut self, loader: Loader, game: String) {
         if !self.idle() {
             return;
         }
         self.deleting = true;
         let game_dir = self.settings.game_dir(&self.data_dir);
-        self.worker.delete_fabric(game, game_dir);
+        self.worker.delete_loader(loader, game, game_dir);
     }
 
     pub fn refresh(&mut self) {
@@ -453,7 +466,7 @@ impl App {
             self.checking = true;
             self.worker.load_manifest(false);
             self.worker.scan();
-            self.load_fabric_games();
+            self.load_loader_games();
         }
     }
 

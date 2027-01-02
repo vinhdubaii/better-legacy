@@ -8,10 +8,11 @@ A lightweight Minecraft: Java Edition launcher written in Rust.
 
 Phase 5: there is a window as well as a command line tool. Both read version
 metadata, download game files, install the Java runtime a version asks for and
-start the game. Both can also install [Fabric](#fabric). **Account login is not
+start the game. Both can also install [Fabric](#fabric), [Quilt](#quilt) and
+[NeoForge](#neoforge). **Account login is not
 available yet** in release builds, so they cannot start the game. Development
 builds can, with an [Ely.by account](#elyby-accounts-development-builds) or an
-offline placeholder. Neither the window, Ely.by sign-in nor Fabric has been
+offline placeholder. Neither the window, Ely.by sign-in nor a mod loader has been
 tried on Windows with a real game yet.
 
 | Program | What it is |
@@ -23,7 +24,7 @@ tried on Windows with a real game yet.
 
 Choose a version and press **Install and play** (release builds: **Install**).
 The buttons below it send feedback, open the game folder (the mods folder when
-Fabric is chosen), refresh the version list and open the menu with preferences,
+a mod loader is chosen), refresh the version list and open the menu with preferences,
 versions and accounts.
 
 - **Accounts:** development builds offer "Ely.by" and "Offline (development)".
@@ -32,7 +33,8 @@ versions and accounts.
 - **Preferences:** game folder, window size, fullscreen, which versions are
   listed and the largest heap. Nothing changes until Save.
 - **Manage versions:** download a version without playing, delete its folder,
-  install [Fabric](#fabric) for it or update its loader. Libraries, assets, Java,
+  install [Fabric](#fabric), [Quilt](#quilt) or [NeoForge](#neoforge) for it, or
+  update a loader. Libraries, assets, Java,
   mods and worlds are never deleted.
 - **Old releases** are those before 1.7.10. Old alpha and beta versions are not
   listed, because they cannot be installed yet.
@@ -61,6 +63,8 @@ better-legacy-cli launch <id> --username <name> --memory 4096 --game-dir <path>
 better-legacy-cli launch <id> --username <name> --dry-run
 better-legacy-cli fabric install latest # Fabric for the latest release
 better-legacy-cli fabric install 1.20.1 --loader <version> --game-dir <path>
+better-legacy-cli quilt install 1.21.1 # same options as fabric install
+better-legacy-cli neoforge install 1.21.1
 better-legacy-cli launch fabric-loader-<loader>-<game> --username <name>
 ```
 
@@ -90,6 +94,9 @@ runtimes/<component>/<platform>.release.json
 versions/<id>/natives/                      unpacked native libraries
 game/                                       the default game directory
 <game directory>/mods/<game version>/       mods for Fabric
+<game directory>/mods/quilt-<game version>/ mods for Quilt
+<game directory>/neoforge/<game version>/   game directory of NeoForge, with mods/
+installers/, launcher_profiles.json         for the NeoForge installer
 ely/<uuid>.token, ely/client-token          Ely.by sign-ins (development builds)
 authlib-injector/                           the Java agent and Ely.by's description
 ```
@@ -115,12 +122,13 @@ that the new release no longer lists are left in place.
 
 ## Fabric
 
-[Fabric](https://fabricmc.net) is the only mod loader supported. The version list
+[Fabric](https://fabricmc.net) is the one loader the version list offers before
+it is installed; see also [Quilt](#quilt). The version list
 has "Fabric <game version>" above every release Fabric supports: choose it and
 press **Install and play** (release builds: **Install**). This downloads the
 vanilla version and Java too. It can also be installed from **Manage versions**
-or with `fabric install`. The preference "Modified (Fabric)" hides these
-entries, and "Only installed" leaves those that are installed.
+or with `fabric install`. The preference "Modified (Fabric, Quilt, NeoForge)"
+hides these entries, and "Only installed" leaves those that are installed.
 
 **Put mod files in `<game directory>/mods/<game version>/`**, such as
 `game/mods/1.20.1/`. Mods made for one Minecraft version crash another, so each
@@ -147,6 +155,55 @@ Worlds, settings and resource packs are shared with vanilla.
   without a hash. It is read from the `.sha1` file beside them in Fabric's Maven
   repository, over HTTPS, and the download is refused if it does not match.
 
+## Quilt
+
+[Quilt](https://quiltmc.org) is installed from **Manage versions** (choose a
+Minecraft version, then "Quilt") or with `quilt install`. It is listed as
+"Quilt <game version>" once installed; it is not offered above every release.
+
+**Put mod files in `<game directory>/mods/quilt-<game version>/`.** Quilt Loader
+is pointed at it with `-Dloader.modsDir`. Worlds, settings and resource packs are
+shared with vanilla.
+
+- The profile comes from [Quilt Meta](https://meta.quiltmc.org) and is handled
+  like Fabric's: stored for offline use, libraries checked by their published
+  `.sha1`, updated with **Update loader**.
+- The default is the newest loader without a pre-release suffix. For Minecraft
+  26 and later it is at least
+  [0.30.0](https://quiltmc.org/en/changelog/quilt-loader/0.30.0/), which treats
+  those versions as unobfuscated.
+- According to third-party reports, **Quilt Standard Libraries (QSL) has no
+  release for Minecraft 26.x**, so mods that need it do not work there. The
+  launcher does not download mods.
+
+## NeoForge
+
+[NeoForge](https://neoforged.net) is installed from **Manage versions** (choose a
+Minecraft version, then "NeoForge") or with `neoforge install`. It is listed as
+"NeoForge <game version>" once installed. Minecraft 1.20.2 and later are
+supported; the old `forge` artifact for 1.20.1 is not.
+
+**Each NeoForge game version has its own game directory,
+`<game directory>/neoforge/<game version>/`.** Put mod files in its `mods/`
+folder. NeoForge has no option to move only that folder, so **worlds, settings,
+screenshots and resource packs are separate from vanilla too**.
+
+- The launcher runs NeoForge's
+  [official installer](https://github.com/neoforged/LegacyInstaller) headless on
+  the data directory, never on `.minecraft`. It needs a network, downloads
+  outside the launcher's own downloader, and can take several minutes. Its output
+  is in `logs/neoforge-installer.log`. **Cancel** stops it.
+- The installer and NeoForge are licensed under the LGPL. They are downloaded on
+  request, checked against the published SHA1 and not bundled with Better Legacy.
+- The default is the newest version that is not a beta. A Minecraft version that
+  only has betas gets the newest one, and the button says so.
+- If a file the installer built is missing or damaged, it is run again before the
+  game starts. **Force update** (`download --force`) runs it again as well.
+- The version number only tells which versions to offer; the installer's
+  `install_profile.json` has to name the same Minecraft version.
+- Deleting NeoForge removes only its version folder. Its game directory, and what
+  the installer put in `libraries/`, are kept.
+
 ## Launching
 
 In the command line tool, `launch` checks the game files and Java, downloading only what is missing, then
@@ -159,7 +216,7 @@ installed first.
 | `--username` | Offline player name: 1 to 16 letters, digits or underscores |
 | `--account <name>` | A saved account instead of `--username` (development builds) |
 | `--memory <MiB>` | Largest heap, replacing the version's own setting (at least 512) |
-| `--game-dir <path>` | Worlds, settings and logs. Default: `<data-dir>/game` |
+| `--game-dir <path>` | Worlds, settings and logs. Default: `<data-dir>/game`. NeoForge uses `neoforge/<game version>/` inside it |
 | `--dry-run` | Do everything except start the game, and print the command |
 
 - **Development builds** (`cargo build`, or the `better-legacy-windows-dev`

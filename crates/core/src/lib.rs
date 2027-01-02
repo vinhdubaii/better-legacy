@@ -12,7 +12,6 @@ mod ely;
 #[cfg(not(debug_assertions))]
 use sha2 as _;
 mod error;
-mod fabric;
 mod fetch;
 mod files;
 mod gamelog;
@@ -20,8 +19,10 @@ mod install;
 mod java;
 mod launch;
 pub mod libraries;
+mod loader;
 pub mod manifest;
 mod natives;
+mod neoforge;
 mod paths;
 mod pipeline;
 mod process;
@@ -34,14 +35,13 @@ mod version_id;
 
 pub use account::{Account, AccountKind, Player, player};
 pub use catalog::{
-    FabricVersion, LocalVersion, LocalVersions, current_fabric, delete_fabric, delete_version,
-    fabric_versions, local_versions, visible_versions,
+    LocalVersion, LocalVersions, ModdedVersion, current_modded, delete_loader, delete_version,
+    local_versions, modded_versions, visible_versions,
 };
 pub use download::{DownloadOptions, Progress, Summary};
 #[cfg(debug_assertions)]
 pub use ely::{Accounts, AuthNetwork, Dpapi, HttpAnswer, Protector};
 pub use error::{Error, Result};
-pub use fabric::{FabricInstall, install_fabric, mods_dir};
 pub use fetch::{
     BoxError, ChunkResult, ChunkStream, Fetch, FetchResult, FetchStream, HttpFetcher, HttpStatus,
 };
@@ -49,8 +49,12 @@ pub use gamelog::{GameLog, LogParser};
 pub use install::Installer;
 pub use java::{JAVA_INDEX_URL, JavaInstall, JavaRuntime, check_java};
 pub use launch::{GameWindow, LaunchCommand, LaunchOptions, prepare};
+pub use loader::{Loader, LoaderInstall, game_directory, install_loader, mods_dir};
 pub use manifest::{ManifestVersion, VersionManifest, VersionType};
-pub use pipeline::{Ready, Stage, Update, install_version};
+pub use neoforge::{
+    InstallerCommand, InstallerExit, JavaProcess, LineSink, RunInstaller, neoforge_game,
+};
+pub use pipeline::{Ready, Stage, Update, install_version, repair_loader};
 pub use process::{Game, Stream, run, start};
 pub use rules::Platform;
 pub use session::Session;

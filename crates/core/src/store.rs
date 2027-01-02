@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 
 use crate::error::{Error, Result};
-use crate::fabric::{merge, read_profile};
 use crate::fetch::{Fetch, HttpFetcher};
 use crate::files::{sha1_hex, write_atomic};
+use crate::loader::{merge, read_profile};
 use crate::manifest::VersionManifest;
 use crate::version::VersionInfo;
 use crate::version_id::VersionId;

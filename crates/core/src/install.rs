@@ -11,6 +11,8 @@ use crate::error::{Error, Result};
 use crate::fetch::{FetchStream, HttpFetcher};
 use crate::files::{Existing, check_file, write_atomic};
 use crate::libraries;
+use crate::loader::Loader;
+use crate::neoforge::{JavaProcess, RunInstaller};
 use crate::paths;
 use crate::rules::Platform;
 use crate::version::{LibraryArtifact, VersionInfo};
@@ -21,6 +23,8 @@ pub struct Installer<F = HttpFetcher> {
     pub(crate) fetcher: Arc<F>,
     pub(crate) platform: Platform,
     pub(crate) options: DownloadOptions,
+    /// Runs the NeoForge installer.
+    pub(crate) runner: Arc<dyn RunInstaller>,
 }
 
 impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
@@ -35,7 +39,14 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
             fetcher: Arc::new(fetcher),
             platform,
             options,
+            runner: Arc::new(JavaProcess),
         }
+    }
+
+    /// Replaces what runs the NeoForge installer.
+    pub fn with_runner(mut self, runner: impl RunInstaller + 'static) -> Self {
+        self.runner = Arc::new(runner);
+        self
     }
 
     /// Downloads the client, libraries, logging config and assets of `info`.
@@ -99,6 +110,13 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
         };
         let tracker = Arc::new(Tracker::new(start, progress));
         summary.add(download_all(&self.fetcher, files, &self.options, &tracker).await?);
+        if let Some((from, to, sha1)) = self.client_copy(id, info)
+            && check_file(&to, None, &sha1) != Existing::Valid
+        {
+            fs::read(&from)
+                .and_then(|bytes| write_atomic(&to, &bytes))
+                .map_err(|source| Error::Io { path: to, source })?;
+        }
         for marker in markers {
             fs::remove_file(&marker).map_err(|source| Error::Io {
                 path: marker,
@@ -121,7 +139,15 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
             return Ok(false);
         }
         self.add_assets(id, &index_path, &mut files)?;
-        let files = without_duplicates(files)?;
+        let mut files = without_duplicates(files)?;
+        if let Some((_, to, sha1)) = self.client_copy(id, info) {
+            files.push(FileTask {
+                url: String::new(),
+                path: to,
+                sha1,
+                size: None,
+            });
+        }
         // Hashing takes a while, so it is kept off the async threads.
         let valid = tokio::task::spawn_blocking(move || {
             files
@@ -131,6 +157,25 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
         Ok(valid
             .await
             .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic())))
+    }
+
+    /// NeoForge expects the client jar under its own name, as Mojang's launcher
+    /// names it, and tells the jar apart from its libraries by that. Where to
+    /// copy it from and to, and its SHA1.
+    fn client_copy(
+        &self,
+        id: &VersionId,
+        info: &VersionInfo,
+    ) -> Option<(PathBuf, PathBuf, String)> {
+        let base = info.base.as_ref()?;
+        let client = info.downloads.client.as_ref()?;
+        (base.loader == Loader::NeoForge).then(|| {
+            (
+                client_jar(&self.data_dir, &base.id),
+                client_jar(&self.data_dir, id),
+                client.sha1.to_ascii_lowercase(),
+            )
+        })
     }
 
     /// The files named directly by the version JSON.
@@ -154,8 +199,25 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
                 size: artifact.size,
             })
         };
+        let built = info
+            .base
+            .as_ref()
+            .is_some_and(|base| base.loader == Loader::NeoForge);
         for library in libraries::resolve(&info.libraries, &self.platform)? {
-            files.push(library_task(library.artifact)?);
+            let task = library_task(library.artifact)?;
+            // The installer made it, and there is nowhere to download it from.
+            if built && task.url.is_empty() {
+                let there = if task.sha1.is_empty() {
+                    task.path.is_file()
+                } else {
+                    check_file(&task.path, task.size, &task.sha1) == Existing::Valid
+                };
+                if !there {
+                    return Err(Error::MissingGenerated(task.path));
+                }
+                continue;
+            }
+            files.push(task);
         }
         if let Some(base) = &info.base {
             // The profile's own file wins where both would be saved.

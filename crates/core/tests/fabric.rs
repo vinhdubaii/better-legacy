@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use better_legacy_core::{
-    BoxError, ChunkResult, ChunkStream, DownloadOptions, Error, FabricInstall, Fetch, FetchResult,
-    FetchStream, HttpStatus, Installer, JAVA_INDEX_URL, LaunchCommand, LaunchOptions, LocalVersion,
-    MetadataStore, Platform, Result, Session, VersionId, VersionManifest, current_fabric,
-    delete_fabric, delete_version, fabric_versions, install_fabric, install_version,
-    local_versions, prepare,
+    BoxError, ChunkResult, ChunkStream, DownloadOptions, Error, Fetch, FetchResult, FetchStream,
+    HttpStatus, Installer, JAVA_INDEX_URL, LaunchCommand, LaunchOptions, Loader, LoaderInstall,
+    LocalVersion, MetadataStore, Platform, Result, Session, VersionId, VersionManifest,
+    current_modded, delete_loader, delete_version, install_loader, install_version, local_versions,
+    modded_versions, prepare,
 };
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
@@ -321,11 +321,12 @@ impl Fixture {
         Installer::new(self.dir.path(), network, Platform::target(), options)
     }
 
-    async fn install(&self, game: &str, loader: Option<&str>) -> Result<FabricInstall> {
-        install_fabric(
+    async fn install(&self, game: &str, loader: Option<&str>) -> Result<LoaderInstall> {
+        install_loader(
             &self.store(),
             &self.installer(),
             &self.manifest,
+            Loader::Fabric,
             &VersionId::new(game).unwrap(),
             loader,
             &self.game_dir(),
@@ -378,7 +379,7 @@ async fn installs_the_newest_stable_loader_with_the_vanilla_files() {
     let fabric = fixture.install("26.3", None).await.unwrap();
 
     assert_eq!(fabric.id.as_str(), "fabric-loader-0.20.1-26.3");
-    assert_eq!(fabric.loader, "0.20.1");
+    assert_eq!(fabric.version, "0.20.1");
     assert_eq!(
         fabric.mods_dir,
         fixture.game_dir().join("mods").join("26.3")
@@ -515,7 +516,10 @@ async fn refuses_what_it_cannot_install() {
     let fixture = Fixture::new();
 
     let error = fixture.install("1.21", None).await.unwrap_err();
-    assert!(matches!(error, Error::UnsupportedByFabric(_)), "{error:?}");
+    assert!(
+        matches!(error, Error::UnsupportedByLoader { .. }),
+        "{error:?}"
+    );
 
     let error = fixture.install("26.3", Some("9.9.9")).await.unwrap_err();
     assert!(matches!(error, Error::UnknownLoader { .. }), "{error:?}");
@@ -537,7 +541,7 @@ async fn refuses_what_it_cannot_install() {
     let unstable = json!([{ "loader": { "version": "0.20.1", "stable": false } }]);
     fixture.serve_loaders("26.3", &unstable);
     let error = fixture.install("26.3", None).await.unwrap_err();
-    assert!(matches!(error, Error::NoStableLoader(_)), "{error:?}");
+    assert!(matches!(error, Error::NoStableLoader { .. }), "{error:?}");
 
     fixture.assert_no_fabric();
     assert!(local_versions(fixture.dir.path()).is_empty());
@@ -558,17 +562,17 @@ async fn an_update_removes_the_old_loader_only_once_it_is_complete() {
     fixture.network.serve(&url, b"something else");
     fixture.install("26.3", None).await.unwrap_err();
 
-    let versions = fabric_versions(fixture.dir.path());
+    let versions = modded_versions(fixture.dir.path());
     assert_eq!(versions.len(), 2);
-    let current = current_fabric(&versions);
+    let current = current_modded(&versions);
     assert_eq!(current.len(), 1);
-    assert_eq!(current[0].loader, "0.20.0");
+    assert_eq!(current[0].version, "0.20.0");
     assert_eq!(current[0].state, LocalVersion::Installed);
 
     fixture.network.serve(&url, loader.as_bytes());
     let new = fixture.install("26.3", None).await.unwrap();
 
-    let versions = fabric_versions(fixture.dir.path());
+    let versions = modded_versions(fixture.dir.path());
     assert_eq!(versions.len(), 1);
     assert_eq!(versions[0].id, new.id.as_str());
     assert!(!fixture.path("versions").join(old.id.as_str()).exists());
@@ -590,7 +594,7 @@ async fn deleting_fabric_keeps_the_rest_and_guards_its_vanilla_version() {
     assert!(matches!(error, Error::Protected { .. }), "{error:?}");
     assert_eq!(fixture.state("26.3"), Some(LocalVersion::Installed));
 
-    delete_fabric(fixture.dir.path(), "26.3", &game_dir).unwrap();
+    delete_loader(fixture.dir.path(), Loader::Fabric, "26.3", &game_dir).unwrap();
 
     fixture.assert_no_fabric();
     assert_eq!(fixture.state("26.3"), Some(LocalVersion::Installed));
@@ -605,18 +609,122 @@ async fn deleting_fabric_keeps_the_rest_and_guards_its_vanilla_version() {
     assert!(matches!(error, Error::UnknownVersion(_)), "{error:?}");
 }
 
+/// Quilt Meta for 26.3: no `stable` field, no particular order, and libraries
+/// with only a name and a repository.
+fn serve_quilt(fixture: &Fixture) {
+    const QUILT: &str = "https://meta.quiltmc.org/v3/versions";
+    let games = json!([{ "version": "26.3", "stable": true }]);
+    fixture
+        .network
+        .serve(&format!("{QUILT}/game"), games.to_string().as_bytes());
+    let loaders = json!([
+        { "loader": { "version": "0.31.0-beta.1" } },
+        { "loader": { "version": "0.29.2" } },
+        { "loader": { "version": "0.30.2" } }
+    ]);
+    let url = format!("{QUILT}/loader/26.3");
+    fixture.network.serve(&url, loaders.to_string().as_bytes());
+
+    let path = "org/quiltmc/quilt-loader/0.30.2/quilt-loader-0.30.2.jar";
+    let jar = format!("https://maven.quiltmc.org/repository/release/{path}");
+    fixture.network.serve(&jar, path.as_bytes());
+    let hash = sha1(path.as_bytes());
+    fixture
+        .network
+        .serve(&format!("{jar}.sha1"), hash.as_bytes());
+    let profile = json!({
+        "id": "quilt-loader-0.30.2-26.3",
+        "inheritsFrom": "26.3",
+        "mainClass": "org.quiltmc.loader.impl.launch.knot.KnotClient",
+        "arguments": { "game": [] },
+        "libraries": [{
+            "name": "org.quiltmc:quilt-loader:0.30.2",
+            "url": "https://maven.quiltmc.org/repository/release/"
+        }]
+    });
+    let url = format!("{QUILT}/loader/26.3/0.30.2/profile/json");
+    fixture.network.serve(&url, profile.to_string().as_bytes());
+}
+
+#[tokio::test]
+async fn quilt_lives_beside_fabric_with_its_own_mods_folder() {
+    let fixture = Fixture::new();
+    serve_quilt(&fixture);
+    let fabric = fixture.install("26.3", None).await.unwrap();
+    let game = VersionId::new("26.3").unwrap();
+
+    let quilt = install_loader(
+        &fixture.store(),
+        &fixture.installer(),
+        &fixture.manifest,
+        Loader::Quilt,
+        &game,
+        None,
+        &fixture.game_dir(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(quilt.id.as_str(), "quilt-loader-0.30.2-26.3");
+    let mods = fixture.game_dir().join("mods").join("quilt-26.3");
+    assert_eq!(quilt.mods_dir, mods);
+    let command = fixture.launch(&quilt.id).await.unwrap();
+    let property = format!("-Dloader.modsDir={}", mods.display());
+    assert!(command.arguments.contains(&property));
+    assert!(
+        command
+            .arguments
+            .contains(&"org.quiltmc.loader.impl.launch.knot.KnotClient".to_owned())
+    );
+
+    let versions = modded_versions(fixture.dir.path());
+    let loaders: Vec<Loader> = versions.iter().map(|version| version.loader).collect();
+    assert_eq!(loaders, [Loader::Fabric, Loader::Quilt]);
+    let test_mod = mods.join("test.jar");
+    fs::write(&test_mod, "mod").unwrap();
+    delete_loader(
+        fixture.dir.path(),
+        Loader::Quilt,
+        "26.3",
+        &fixture.game_dir(),
+    )
+    .unwrap();
+    assert_eq!(fixture.state(quilt.id.as_str()), None);
+    assert_eq!(
+        fixture.state(fabric.id.as_str()),
+        Some(LocalVersion::Installed)
+    );
+    assert!(test_mod.is_file());
+}
+
 #[tokio::test]
 async fn the_supported_versions_are_remembered_offline() {
     let fixture = Fixture::new();
-    assert!(fixture.store().cached_fabric_games().is_none());
-    let online = fixture.store().fabric_games().await.unwrap();
+    assert!(
+        fixture
+            .store()
+            .cached_loader_games(Loader::Fabric)
+            .is_none()
+    );
+    let online = fixture.store().loader_games(Loader::Fabric).await.unwrap();
 
     fixture.network.go_offline();
 
-    assert_eq!(fixture.store().fabric_games().await.unwrap(), online);
-    assert_eq!(fixture.store().cached_fabric_games(), Some(online));
+    assert_eq!(
+        fixture.store().loader_games(Loader::Fabric).await.unwrap(),
+        online
+    );
+    assert_eq!(
+        fixture.store().cached_loader_games(Loader::Fabric),
+        Some(online)
+    );
     fs::remove_file(fixture.path("fabric_games.json")).unwrap();
-    let error = fixture.store().fabric_games().await.unwrap_err();
+    let error = fixture
+        .store()
+        .loader_games(Loader::Fabric)
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::Network { .. }), "{error:?}");
 }
 
@@ -628,10 +736,11 @@ async fn updating_to_the_same_loader_never_marks_it_incomplete() {
     let seen = Arc::new(Mutex::new(false));
 
     let (watched, flag) = (marker.clone(), Arc::clone(&seen));
-    install_fabric(
+    install_loader(
         &fixture.store(),
         &fixture.installer(),
         &fixture.manifest,
+        Loader::Fabric,
         &VersionId::new("26.3").unwrap(),
         None,
         &fixture.game_dir(),

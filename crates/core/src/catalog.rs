@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{self, Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::fabric::read_profile;
 use crate::install::{client_jar, incomplete_marker, is_installed, version_dir};
+use crate::loader::{Loader, read_profile};
 use crate::manifest::{ManifestVersion, VersionManifest, VersionType};
 use crate::settings::Preferences;
 use crate::version_id::VersionId;
@@ -69,14 +69,17 @@ pub fn local_versions(data_dir: &Path) -> LocalVersions {
         };
         let state = if incomplete_marker(data_dir, &id).exists() {
             LocalVersion::Incomplete
-        } else if client_jar(data_dir, &id).is_file() {
-            LocalVersion::Installed
         } else if let Ok(Some(profile)) = read_profile(data_dir, &id) {
-            // A Fabric version has no jar of its own: it needs the vanilla one.
+            // A loader version needs the vanilla one. Only NeoForge also has a
+            // jar of its own.
+            let own_jar = Loader::of_id(id.as_str()) != Some(Loader::NeoForge)
+                || client_jar(data_dir, &id).is_file();
             match VersionId::new(&profile.inherits_from) {
-                Ok(game) if is_installed(data_dir, &game) => LocalVersion::Installed,
+                Ok(game) if own_jar && is_installed(data_dir, &game) => LocalVersion::Installed,
                 _ => LocalVersion::Incomplete,
             }
+        } else if client_jar(data_dir, &id).is_file() {
+            LocalVersion::Installed
         } else {
             // Only the cached version JSON.
             continue;
@@ -86,29 +89,31 @@ pub fn local_versions(data_dir: &Path) -> LocalVersions {
     local
 }
 
-/// An installed or partly installed Fabric version.
+/// An installed or partly installed mod loader version.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FabricVersion {
+pub struct ModdedVersion {
+    pub loader: Loader,
     /// The ID to launch.
     pub id: String,
     /// The Minecraft version.
     pub game: String,
-    /// The version of Fabric Loader.
-    pub loader: String,
+    /// The version of the loader.
+    pub version: String,
     pub state: LocalVersion,
 }
 
-/// The Fabric versions on disk, by Minecraft version.
+/// The mod loader versions on disk, by Minecraft version and loader.
 ///
-/// There is normally one for each. An update that did not finish leaves a
-/// second one: see [`current_fabric`].
-pub fn fabric_versions(data_dir: &Path) -> Vec<FabricVersion> {
+/// There is normally one for each pair. An update that did not finish leaves a
+/// second one: see [`current_modded`].
+pub fn modded_versions(data_dir: &Path) -> Vec<ModdedVersion> {
     let mut versions: Vec<_> = local_versions(data_dir)
         .into_iter()
         .filter_map(|(id, state)| {
             let profile = read_profile(data_dir, &VersionId::new(&id).ok()?).ok()??;
-            Some(FabricVersion {
-                loader: profile.loader()?.to_owned(),
+            Some(ModdedVersion {
+                loader: Loader::of_id(&id)?,
+                version: profile.loader_version()?.to_owned(),
                 game: profile.inherits_from,
                 id,
                 state,
@@ -124,30 +129,34 @@ pub fn fabric_versions(data_dir: &Path) -> Vec<FabricVersion> {
         let incomplete = version.state != LocalVersion::Installed;
         (
             version.game.clone(),
+            version.loader,
             incomplete,
-            Reverse(numbers(&version.loader)),
+            Reverse(numbers(&version.version)),
         )
     });
     versions
 }
 
-/// One Fabric version for each Minecraft version: the installed one with the
-/// newest loader.
-pub fn current_fabric(versions: &[FabricVersion]) -> Vec<&FabricVersion> {
-    let mut current: Vec<&FabricVersion> = Vec::new();
+/// One version for each Minecraft version and loader: the installed one with
+/// the newest loader.
+pub fn current_modded(versions: &[ModdedVersion]) -> Vec<&ModdedVersion> {
+    let mut current: Vec<&ModdedVersion> = Vec::new();
     for version in versions {
-        if current.last().is_none_or(|last| last.game != version.game) {
+        if current
+            .last()
+            .is_none_or(|last| last.game != version.game || last.loader != version.loader)
+        {
             current.push(version);
         }
     }
     current
 }
 
-/// Deletes every Fabric version for the Minecraft version `game`. Their mods
-/// folder is in the game folder and stays.
-pub fn delete_fabric(data_dir: &Path, game: &str, game_dir: &Path) -> Result<()> {
-    for version in fabric_versions(data_dir) {
-        if version.game == game {
+/// Deletes every version of `loader` for the Minecraft version `game`. Mods and
+/// worlds are in the game folder and stay.
+pub fn delete_loader(data_dir: &Path, loader: Loader, game: &str, game_dir: &Path) -> Result<()> {
+    for version in modded_versions(data_dir) {
+        if version.loader == loader && version.game == game {
             delete_version(data_dir, &VersionId::new(&version.id)?, game_dir)?;
         }
     }
@@ -157,7 +166,7 @@ pub fn delete_fabric(data_dir: &Path, game: &str, game_dir: &Path) -> Result<()>
 /// Deletes `versions/<id>`, and nothing that other versions or the player use:
 /// libraries, assets, Java and worlds stay.
 ///
-/// A version that an installed Fabric version is built on is not deleted.
+/// A version that an installed mod loader is built on is not deleted.
 pub fn delete_version(data_dir: &Path, id: &VersionId, game_dir: &Path) -> Result<()> {
     let dir = version_dir(data_dir, id);
     let refuse = |reason| {
@@ -178,11 +187,11 @@ pub fn delete_version(data_dir: &Path, id: &VersionId, game_dir: &Path) -> Resul
         return refuse("it contains worlds");
     }
     // Windows ignores case here too.
-    let needed = fabric_versions(data_dir)
+    let needed = modded_versions(data_dir)
         .iter()
         .any(|version| version.game.eq_ignore_ascii_case(id.as_str()));
     if needed {
-        return refuse("Fabric is installed for it, delete Fabric first");
+        return refuse("a mod loader is installed for it, delete that first");
     }
     fs::remove_dir_all(&dir).map_err(|source| Error::Io { path: dir, source })?;
     // Usually there is none.

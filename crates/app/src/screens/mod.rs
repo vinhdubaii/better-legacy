@@ -148,7 +148,7 @@ fn list_box(ui: &mut Ui, below: f32, add: impl FnOnce(&mut Ui)) {
 fn choice_title(choice: Selected) -> String {
     match choice {
         Selected::Vanilla(version) => title(version),
-        Selected::Fabric(version) => format!("Fabric {}", version.game),
+        Selected::Modded(version) => format!("{} {}", version.loader.name(), version.game),
         Selected::NewFabric(version) => format!("Fabric {}", version.id),
     }
 }

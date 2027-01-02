@@ -17,7 +17,8 @@ const MIN_SECRET: usize = 8;
 const MAX_COMMAND_LINE: usize = 32_767;
 
 /// These add the user's own options to any Java.
-const JAVA_OPTION_VARIABLES: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
+pub(crate) const JAVA_OPTION_VARIABLES: [&str; 3] =
+    ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
 
 /// Which output of the game a line came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

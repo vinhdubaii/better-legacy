@@ -8,9 +8,9 @@ use std::path::{self, Path, PathBuf};
 
 use crate::arguments::{self, Parts, Values};
 use crate::error::{Error, Result};
-use crate::fabric::mods_dir;
 use crate::install::{client_jar, libraries_dir, log_config, version_dir};
 use crate::libraries::{self, LibraryKind};
+use crate::loader::{Loader, game_directory, mods_dir};
 use crate::natives;
 use crate::paths;
 use crate::process;
@@ -65,7 +65,11 @@ pub fn prepare(
 ) -> Result<LaunchCommand> {
     // The game runs in its own directory, so relative paths would break.
     let data_dir = absolute(&options.data_dir)?;
-    let game_dir = absolute(&options.game_dir)?;
+    let configured_dir = absolute(&options.game_dir)?;
+    let game_dir = match &info.base {
+        Some(base) => game_directory(base.loader, &configured_dir, &base.id),
+        None => configured_dir.clone(),
+    };
     let java = absolute(&options.java)?;
     let libraries_dir = libraries_dir(&data_dir);
     let natives_dir = version_dir(&data_dir, id).join("natives");
@@ -133,11 +137,19 @@ pub fn prepare(
     };
 
     let mut extra_jvm = Vec::new();
-    // Fabric Loader reads mods from here instead of `<game folder>/mods`.
+    // The loader reads mods from here instead of `<game folder>/mods`.
     if let Some(base) = &info.base {
-        let mods = mods_dir(&game_dir, &base.id);
+        let mods = mods_dir(base.loader, &configured_dir, &base.id);
         create_dir(&mods)?;
-        extra_jvm.push(format!("-Dfabric.modsFolder={}", text(&mods)?));
+        let property = match base.loader {
+            Loader::Fabric => Some("fabric.modsFolder"),
+            Loader::Quilt => Some("loader.modsDir"),
+            // Reads `mods/` of its game folder, which is already its own.
+            Loader::NeoForge => None,
+        };
+        if let Some(property) = property {
+            extra_jvm.push(format!("-D{property}={}", text(&mods)?));
+        }
     }
     extra_jvm.extend_from_slice(&options.jvm_arguments);
 
@@ -176,7 +188,7 @@ fn classpath(
             entries.push(libraries_dir.join(paths::relative(&library.artifact.path)?));
         }
     }
-    entries.push(client_jar(data_dir, info.jar_id(id)));
+    entries.push(client_jar(data_dir, info.class_path_jar_id(id)));
 
     // Windows ignores case in file names, so the comparison does too.
     let mut seen = HashSet::new();

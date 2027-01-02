@@ -46,6 +46,7 @@ pub fn status(app: &mut App, ui: &mut Ui, window: Rect) {
             ref version,
             stage,
             progress,
+            ref output,
             cancelling,
             ..
         } => {
@@ -62,7 +63,14 @@ pub fn status(app: &mut App, ui: &mut Ui, window: Rect) {
                     app.cancel();
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.colored_label(theme::WEAK_TEXT, progress_text(progress));
+                    // The installer has no total to show a fraction of.
+                    let text = if stage == Stage::Loader && !output.is_empty() {
+                        output.clone()
+                    } else {
+                        progress_text(progress)
+                    };
+                    let label = RichText::new(text).color(theme::WEAK_TEXT);
+                    ui.add(Label::new(label).truncate());
                 });
             });
         }
@@ -116,6 +124,7 @@ fn stage_text(purpose: Purpose, stage: Stage, version: &str) -> String {
         Stage::Metadata => "Getting version information",
         Stage::GameFiles => "Checking and downloading game files",
         Stage::Java => "Checking and downloading Java",
+        Stage::Loader => "Running the NeoForge installer",
         Stage::Starting => "Starting Minecraft",
     };
     let goal = match purpose {
@@ -152,7 +161,7 @@ pub fn dialog(app: &mut App, context: &egui::Context) {
     };
     let mut close = false;
     let mut delete = None;
-    let mut delete_fabric = None;
+    let mut delete_loader = None;
     let mut open_log = None;
     let frame = egui::Frame::popup(&context.global_style()).inner_margin(16);
     let modal = Modal::new(Id::unique("dialog"))
@@ -207,16 +216,17 @@ pub fn dialog(app: &mut App, context: &egui::Context) {
                         close = ui.button("Cancel").clicked();
                     });
                 }
-                Dialog::ConfirmDeleteFabric(game) => {
+                Dialog::ConfirmDeleteLoader(loader, game) => {
                     ui.set_width(380.0);
-                    ui.heading(format!("Delete Fabric {game}?"));
-                    ui.label(
-                        "Only the Fabric version folder is deleted. Your mods, worlds, Minecraft \
-                     itself, libraries and assets are kept.",
-                    );
+                    ui.heading(format!("Delete {} {game}?", loader.name()));
+                    ui.label(format!(
+                        "Only the {} version folder is deleted. Your mods, worlds, Minecraft \
+                         itself, libraries and assets are kept.",
+                        loader.name()
+                    ));
                     ui.horizontal(|ui| {
                         if ui.button("Delete").clicked() {
-                            delete_fabric = Some(game.clone());
+                            delete_loader = Some((*loader, game.clone()));
                         }
                         close = ui.button("Cancel").clicked();
                     });
@@ -228,8 +238,8 @@ pub fn dialog(app: &mut App, context: &egui::Context) {
     }
     if let Some(id) = delete {
         app.delete(id);
-    } else if let Some(game) = delete_fabric {
-        app.delete_fabric(game);
+    } else if let Some((loader, game)) = delete_loader {
+        app.delete_loader(loader, game);
     } else if !close && !modal.should_close() && app.dialog.is_none() {
         app.dialog = Some(dialog);
     }

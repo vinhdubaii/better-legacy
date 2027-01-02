@@ -58,14 +58,24 @@ pub enum Error {
     #[error("unknown version: {0:?}")]
     UnknownVersion(String),
 
-    #[error("Fabric does not support Minecraft {0}")]
-    UnsupportedByFabric(String),
+    #[error("{name} does not support Minecraft {game}")]
+    UnsupportedByLoader { name: &'static str, game: String },
 
-    #[error("Fabric has no loader {loader} for Minecraft {game}")]
-    UnknownLoader { loader: String, game: String },
+    #[error("{name} has no loader {loader} for Minecraft {game}")]
+    UnknownLoader {
+        name: &'static str,
+        loader: String,
+        game: String,
+    },
 
-    #[error("Fabric has no stable loader for Minecraft {0}, choose a loader version")]
-    NoStableLoader(String),
+    #[error("{name} has no stable loader for Minecraft {game}, choose a loader version")]
+    NoStableLoader { name: &'static str, game: String },
+
+    #[error("the NeoForge installer failed ({status}), see {}", log.display())]
+    InstallerFailed { status: String, log: PathBuf },
+
+    #[error("{} is missing, only the NeoForge installer can make it: use Force update", .0.display())]
+    MissingGenerated(PathBuf),
 
     #[error("version {id} is not supported yet: {reason}")]
     UnsupportedVersion { id: String, reason: &'static str },

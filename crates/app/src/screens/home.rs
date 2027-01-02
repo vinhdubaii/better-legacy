@@ -169,20 +169,20 @@ fn icon_row(app: &mut App, ui: &mut Ui, width: f32) {
         if icons::button(ui, size, Icon::Feedback, "Send feedback", true).clicked() {
             ui.ctx().open_url(OpenUrl::new_tab(ISSUES_URL));
         }
-        // With Fabric chosen, the folder people want is the one for its mods.
-        let game = app
+        // With a loader chosen, the folder people want is the one for its mods.
+        let modded = app
             .selected_version()
-            .and_then(|choice| choice.fabric_game())
-            .and_then(|game| VersionId::new(game).ok());
-        let tooltip = if game.is_some() {
+            .and_then(|choice| choice.loader_game())
+            .and_then(|(loader, game)| Some((loader, VersionId::new(game).ok()?)));
+        let tooltip = if modded.is_some() {
             "Open mods folder"
         } else {
             "Open game folder"
         };
         if icons::button(ui, size, Icon::Folder, tooltip, true).clicked() {
             let mut folder = app.settings.game_dir(&app.data_dir);
-            if let Some(game) = &game {
-                folder = mods_dir(&folder, game);
+            if let Some((loader, game)) = &modded {
+                folder = mods_dir(*loader, &folder, game);
             }
             app.open_folder(&folder);
         }
