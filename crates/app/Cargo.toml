@@ -12,3 +12,6 @@ image.workspace = true
 rfd.workspace = true
 zeroize.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+serde_json.workspace = true

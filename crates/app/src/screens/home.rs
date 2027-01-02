@@ -1,12 +1,12 @@
 //! The main panel: account, version and the large button.
 
-use better_legacy_core::{Account, LocalVersion, VersionId, mods_dir, visible_versions};
+use better_legacy_core::{Account, VersionId, mods_dir};
 use eframe::egui::{
     self, Align2, Button, Checkbox, ComboBox, FontId, OpenUrl, Popup, RichText, Role, Sense,
     TextStyle, Ui, WidgetInfo, vec2,
 };
 
-use crate::app::{App, CAN_LOG_IN, Selected};
+use crate::app::{App, CAN_LOG_IN};
 use crate::icons::{self, Icon};
 use crate::state::{Action, Purpose, Screen, play_button};
 use crate::theme;
@@ -96,8 +96,7 @@ fn version_box(app: &mut App, ui: &mut Ui, width: f32) {
         (Some(manifest), Some(_)) if app.settings.version.is_none() => {
             format!("Latest release {}", manifest.latest.release)
         }
-        (_, Some(Selected::Vanilla(version))) => super::title(version),
-        (_, Some(Selected::Fabric(version))) => super::fabric_title(version),
+        (_, Some(choice)) => super::choice_title(choice),
         _ if app.checking => "Loading versions…".to_owned(),
         _ => "No version list".to_owned(),
     };
@@ -112,31 +111,21 @@ fn version_box(app: &mut App, ui: &mut Ui, width: f32) {
                 let Some(manifest) = &manifest else {
                     return;
                 };
-                let current = app.settings.version.as_deref();
                 let latest = format!("Latest release {}", manifest.latest.release);
-                if ui.selectable_label(current.is_none(), latest).clicked() {
+                let is_latest = app.settings.version.is_none();
+                if ui.selectable_label(is_latest, latest).clicked() {
                     chosen = Some(None);
                 }
-                for version in super::fabric_list(app) {
-                    if version.state != LocalVersion::Installed {
-                        continue;
-                    }
-                    let selected = current == Some(version.id.as_str());
+                // A choice of new Fabric may stand for the installed one by now.
+                let current = app.selected_version().map(|choice| choice.id());
+                for choice in app.version_list() {
+                    let id = choice.id();
+                    let selected = !is_latest && current.as_ref() == Some(&id);
                     if ui
-                        .selectable_label(selected, super::fabric_title(version))
+                        .selectable_label(selected, super::choice_title(choice))
                         .clicked()
                     {
-                        chosen = Some(Some(version.id.clone()));
-                    }
-                }
-                let preferences = &app.settings.preferences;
-                for version in visible_versions(manifest, preferences, &app.local) {
-                    let selected = current == Some(version.id.as_str());
-                    if ui
-                        .selectable_label(selected, super::title(version))
-                        .clicked()
-                    {
-                        chosen = Some(Some(version.id.clone()));
+                        chosen = Some(Some(id));
                     }
                 }
             });
@@ -148,9 +137,7 @@ fn version_box(app: &mut App, ui: &mut Ui, width: f32) {
 }
 
 fn large_button(app: &mut App, ui: &mut Ui, width: f32) {
-    let id = app
-        .selected_version()
-        .map(|version| version.id().to_owned());
+    let id = app.selected_version().map(|version| version.id());
     let button = play_button(
         id.as_deref().is_some_and(|id| app.installed(id)),
         app.settings.account().is_some(),
@@ -183,10 +170,10 @@ fn icon_row(app: &mut App, ui: &mut Ui, width: f32) {
             ui.ctx().open_url(OpenUrl::new_tab(ISSUES_URL));
         }
         // With Fabric chosen, the folder people want is the one for its mods.
-        let game = match app.selected_version() {
-            Some(Selected::Fabric(version)) => VersionId::new(&version.game).ok(),
-            _ => None,
-        };
+        let game = app
+            .selected_version()
+            .and_then(|choice| choice.fabric_game())
+            .and_then(|game| VersionId::new(game).ok());
         let tooltip = if game.is_some() {
             "Open mods folder"
         } else {

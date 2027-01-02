@@ -72,6 +72,7 @@ pub fn status(app: &mut App, ui: &mut Ui, window: Rect) {
             let problem = app
                 .list_problem
                 .as_ref()
+                .or_else(|| app.fabric_problem())
                 .filter(|_| activity == Activity::Idle && !app.checking && !app.deleting);
             match problem.cloned() {
                 Some(problem) => {
@@ -101,6 +102,8 @@ fn idle_message(app: &App) -> Option<String> {
         "Offline: showing the saved version list, which may be out of date."
     } else if app.list_problem.is_some() {
         "No version list. Connect to the internet and refresh."
+    } else if app.fabric_problem().is_some() {
+        "Could not get the Fabric versions. Refresh to try again."
     } else {
         return app.warning.clone();
     };

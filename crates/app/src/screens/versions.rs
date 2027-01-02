@@ -1,11 +1,11 @@
 //! Manage versions: what is installed, downloading, deleting and Fabric.
 
-use better_legacy_core::{LocalVersion, VersionId, visible_versions};
+use better_legacy_core::{LocalVersion, VersionId};
 use eframe::egui::{Button, ScrollArea, Ui, vec2};
 
 use crate::app::{App, Dialog};
 use crate::icons::{self, Icon};
-use crate::state::{Purpose, Screen};
+use crate::state::{Purpose, Screen, Selected};
 use crate::theme;
 
 /// A line of the list.
@@ -15,46 +15,46 @@ struct Row {
     note: String,
     /// The Minecraft version.
     game: String,
+    /// Installed Fabric, even if only partly.
     fabric: bool,
 }
 
 fn rows(app: &App) -> Vec<Row> {
-    let only_installed = app.settings.preferences.only_installed;
-    let mut rows: Vec<Row> = super::fabric_list(app)
+    let note = |state: Option<&LocalVersion>| match state {
+        Some(LocalVersion::Installed) => "installed",
+        Some(LocalVersion::Incomplete) => "incomplete",
+        None => "",
+    };
+    app.version_list()
         .into_iter()
-        .filter(|version| !only_installed || version.state == LocalVersion::Installed)
-        .map(|version| {
-            let state = match version.state {
-                LocalVersion::Installed => "installed",
-                LocalVersion::Incomplete => "incomplete",
+        .filter(|choice| match choice {
+            Selected::Fabric(version) => {
+                !app.settings.preferences.only_installed || version.state == LocalVersion::Installed
+            }
+            _ => true,
+        })
+        .map(|choice| {
+            let (game, note, fabric) = match choice {
+                Selected::Vanilla(version) => {
+                    let state = note(app.local.get(&version.id));
+                    (version.id.clone(), state.to_owned(), false)
+                }
+                Selected::Fabric(version) => {
+                    let state = note(Some(&version.state));
+                    let text = format!("loader {}, {state}", version.loader);
+                    (version.game.clone(), text, true)
+                }
+                Selected::NewFabric(version) => (version.id.clone(), String::new(), false),
             };
             Row {
-                id: version.id.clone(),
-                title: super::fabric_title(version),
-                note: format!("loader {}, {state}", version.loader),
-                game: version.game.clone(),
-                fabric: true,
+                id: choice.id(),
+                title: super::choice_title(choice),
+                note,
+                game,
+                fabric,
             }
         })
-        .collect();
-    if let Some(manifest) = &app.manifest {
-        let versions = visible_versions(manifest, &app.settings.preferences, &app.local);
-        rows.extend(versions.into_iter().map(|version| {
-            let note = match app.local.get(&version.id) {
-                Some(LocalVersion::Installed) => "installed",
-                Some(LocalVersion::Incomplete) => "incomplete",
-                None => "",
-            };
-            Row {
-                id: version.id.clone(),
-                title: super::title(version),
-                note: note.to_owned(),
-                game: version.id.clone(),
-                fabric: false,
-            }
-        }));
-    }
-    rows
+        .collect()
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {

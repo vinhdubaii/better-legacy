@@ -115,11 +115,12 @@ that the new release no longer lists are left in place.
 
 ## Fabric
 
-[Fabric](https://fabricmc.net) is the only mod loader supported. Install it from
-**Manage versions** (choose a version, then **Install Fabric**) or with `fabric
-install`. This downloads the vanilla version and Java too. The chosen version
-then appears as "Fabric <game version>"; the preference "Modified (Fabric)"
-hides these.
+[Fabric](https://fabricmc.net) is the only mod loader supported. The version list
+has "Fabric <game version>" above every release Fabric supports: choose it and
+press **Install and play** (release builds: **Install**). This downloads the
+vanilla version and Java too. It can also be installed from **Manage versions**
+or with `fabric install`. The preference "Modified (Fabric)" hides these
+entries, and "Only installed" leaves those that are installed.
 
 **Put mod files in `<game directory>/mods/<game version>/`**, such as
 `game/mods/1.20.1/`. Mods made for one Minecraft version crash another, so each

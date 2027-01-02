@@ -85,8 +85,8 @@ pub struct Request {
     pub id: VersionId,
     /// What the user is told is being worked on, after "Minecraft".
     pub name: String,
-    /// Set to install Fabric for the Minecraft version `id`, with this game
-    /// folder.
+    /// Set to install Fabric for the Minecraft version `id` first, with this
+    /// game folder.
     pub fabric: Option<PathBuf>,
     pub force: bool,
     /// `None` only installs.
@@ -192,8 +192,10 @@ impl Worker {
         self.spawn(async move {
             let name = &request.name;
             let title = match (&request.fabric, &request.launch) {
-                (Some(_), _) => format!("Could not install Fabric for Minecraft {}", request.id),
-                (None, Some(_)) => format!("Could not start Minecraft {name}"),
+                (_, Some(_)) => format!("Could not start Minecraft {name}"),
+                (Some(_), None) => {
+                    format!("Could not install Fabric for Minecraft {}", request.id)
+                }
                 (None, None) => format!("Could not install Minecraft {name}"),
             };
             let report = {
@@ -363,15 +365,15 @@ async fn get_ready(
         ..DownloadOptions::default()
     };
     let platform = Platform::target();
-    let installer = Installer::new(&data_dir, fetcher, platform.clone(), options);
+    let mut installer = Installer::new(&data_dir, fetcher.clone(), platform.clone(), options);
 
     let report = {
         let outbox = outbox.clone();
         move |event| outbox.send(Event::Job(job, event))
     };
-    let last = Mutex::new(None::<Instant>);
-    let on_update = {
+    let updates = || {
         let report = report.clone();
+        let last = Mutex::new(None::<Instant>);
         move |update| match update {
             Update::Stage(stage) => report(JobEvent::Stage(stage)),
             Update::Progress(progress) => {
@@ -387,31 +389,37 @@ async fn get_ready(
             Update::Warning(_) => {}
         }
     };
+    let mut id = request.id;
     if let Some(game_dir) = &request.fabric {
         let installed = install_fabric(
             &store,
             &installer,
             &request.manifest,
-            &request.id,
+            &id,
             None,
             game_dir,
-            on_update,
+            updates(),
         )
         .await?;
         outbox.send(Event::FabricInstalled {
-            game: request.id.to_string(),
+            game: id.to_string(),
             id: installed.id.to_string(),
         });
-        return Ok(None);
+        if request.launch.is_none() {
+            return Ok(None);
+        }
+        // So that the window lists it while the game is being started.
+        scan(data_dir.clone(), &outbox).await;
+        id = installed.id;
+        // Every file is fresh: a forced update must not fetch them twice.
+        installer = Installer::new(
+            &data_dir,
+            fetcher,
+            platform.clone(),
+            DownloadOptions::default(),
+        );
     }
-    let ready = install_version(
-        &store,
-        &installer,
-        &request.manifest,
-        &request.id,
-        on_update,
-    )
-    .await?;
+    let ready = install_version(&store, &installer, &request.manifest, &id, updates()).await?;
 
     let (Some(launch), Some(player)) = (request.launch, player) else {
         return Ok(None);
@@ -425,7 +433,6 @@ async fn get_ready(
         jvm_arguments: player.jvm_arguments,
         window: Some(launch.window),
     };
-    let id = request.id;
     blocking(move || {
         let command = prepare(&id, &ready.info, &platform, &player.session, &options)?;
         Ok(Some((command, player.session.access_token)))

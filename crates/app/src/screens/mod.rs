@@ -6,14 +6,14 @@ mod overlays;
 mod preferences;
 mod versions;
 
-use better_legacy_core::{FabricVersion, ManifestVersion, VersionType, current_fabric};
+use better_legacy_core::{ManifestVersion, VersionType};
 use eframe::egui::{
     self, Align2, Pos2, Rect, Role, Sense, Stroke, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
     pos2, vec2,
 };
 
 use crate::app::{App, CAN_LOG_IN};
-use crate::state::Screen;
+use crate::state::{Screen, Selected};
 use crate::theme;
 
 /// The password field of the Ely.by form.
@@ -144,23 +144,13 @@ fn list_box(ui: &mut Ui, below: f32, add: impl FnOnce(&mut Ui)) {
     add(&mut inside);
 }
 
-/// Such as "Fabric 1.20.1".
-fn fabric_title(version: &FabricVersion) -> String {
-    format!("Fabric {}", version.game)
-}
-
-/// One Fabric version for each Minecraft version, newest Minecraft first, or
-/// none if the preferences hide them.
-fn fabric_list(app: &App) -> Vec<&FabricVersion> {
-    if !app.settings.preferences.modified {
-        return Vec::new();
+/// Such as "Release 26.4.1" or "Fabric 26.4.1".
+fn choice_title(choice: Selected) -> String {
+    match choice {
+        Selected::Vanilla(version) => title(version),
+        Selected::Fabric(version) => format!("Fabric {}", version.game),
+        Selected::NewFabric(version) => format!("Fabric {}", version.id),
     }
-    let mut versions = current_fabric(&app.fabric);
-    if let Some(manifest) = &app.manifest {
-        let position = |game: &str| manifest.versions.iter().position(|v| v.id == game);
-        versions.sort_by_cached_key(|version| position(&version.game));
-    }
-    versions
 }
 
 /// Such as "Release 26.4.1".

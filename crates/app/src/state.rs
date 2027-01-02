@@ -1,8 +1,12 @@
 //! What the launcher is doing, separate from how it is drawn.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-use better_legacy_core::{FabricVersion, Progress, Stage, current_fabric};
+use better_legacy_core::{
+    FabricVersion, LocalVersions, ManifestVersion, Preferences, Progress, Stage, VersionManifest,
+    VersionType, current_fabric, visible_versions,
+};
 
 use crate::problem::Problem;
 
@@ -178,6 +182,102 @@ pub fn chosen_fabric<'a>(versions: &'a [FabricVersion], id: &str) -> Option<&'a 
         rest.strip_suffix(version.game.as_str())
             .is_some_and(|loader| loader.ends_with('-'))
     })
+}
+
+/// Starts the saved choice of a Fabric version that is not installed yet, before
+/// its Minecraft version. No version ID has a colon.
+pub const NEW_FABRIC: &str = "fabric:";
+
+/// A version that can be chosen.
+#[derive(Debug, Clone, Copy)]
+pub enum Selected<'a> {
+    Vanilla(&'a ManifestVersion),
+    Fabric(&'a FabricVersion),
+    /// Fabric for a Minecraft version it is not installed for yet.
+    NewFabric(&'a ManifestVersion),
+}
+
+impl<'a> Selected<'a> {
+    /// What is saved as the choice, and what installing or starting takes.
+    pub fn id(self) -> String {
+        match self {
+            Self::Vanilla(version) => version.id.clone(),
+            Self::Fabric(version) => version.id.clone(),
+            Self::NewFabric(version) => format!("{NEW_FABRIC}{}", version.id),
+        }
+    }
+
+    /// The Minecraft version, if this is Fabric.
+    pub fn fabric_game(self) -> Option<&'a str> {
+        match self {
+            Self::Vanilla(_) => None,
+            Self::Fabric(version) => Some(&version.game),
+            Self::NewFabric(version) => Some(&version.id),
+        }
+    }
+}
+
+/// What the saved choice `id` means now, if it still means something.
+pub fn chosen_version<'a>(
+    manifest: &'a VersionManifest,
+    fabric: &'a [FabricVersion],
+    id: &str,
+) -> Option<Selected<'a>> {
+    if let Some(game) = id.strip_prefix(NEW_FABRIC) {
+        // It may have been installed since.
+        let mut versions = current_fabric(fabric).into_iter();
+        return match versions.find(|version| version.game == game) {
+            Some(version) => Some(Selected::Fabric(version)),
+            None => manifest.find(game).map(Selected::NewFabric),
+        };
+    }
+    chosen_fabric(fabric, id)
+        .map(Selected::Fabric)
+        .or_else(|| manifest.find(id).map(Selected::Vanilla))
+}
+
+/// The versions to choose from, newest first, with Fabric directly above the
+/// Minecraft version it is for, as in Legacy Launcher.
+///
+/// Fabric is offered for every listed release in `supported`, and an installed
+/// Fabric version is listed whether or not its Minecraft version is.
+pub fn version_list<'a>(
+    manifest: &'a VersionManifest,
+    preferences: &Preferences,
+    local: &LocalVersions,
+    fabric: &'a [FabricVersion],
+    supported: &[String],
+) -> Vec<Selected<'a>> {
+    let visible: HashSet<&str> = visible_versions(manifest, preferences, local)
+        .into_iter()
+        .map(|version| version.id.as_str())
+        .collect();
+    let mut installed = if preferences.modified {
+        current_fabric(fabric)
+    } else {
+        Vec::new()
+    };
+    let offer = preferences.modified && !preferences.only_installed;
+
+    let mut list = Vec::new();
+    for version in &manifest.versions {
+        let shown = visible.contains(version.id.as_str());
+        if let Some(index) = installed.iter().position(|known| known.game == version.id) {
+            list.push(Selected::Fabric(installed.remove(index)));
+        } else if offer
+            && shown
+            && version.kind == VersionType::Release
+            && supported.contains(&version.id)
+        {
+            list.push(Selected::NewFabric(version));
+        }
+        if shown {
+            list.push(Selected::Vanilla(version));
+        }
+    }
+    // Fabric for versions that are no longer in the manifest.
+    list.extend(installed.into_iter().map(Selected::Fabric));
+    list
 }
 
 /// What the large button does.
@@ -357,6 +457,109 @@ mod tests {
         assert_eq!(game("fabric-loader-0.19.0-1.20.1"), Some("1.20.1"));
         assert_eq!(game("fabric-loader-0.19.0-1.21"), None);
         assert_eq!(game("1.20.1"), None);
+    }
+
+    fn manifest() -> VersionManifest {
+        let version = |id: &str, kind: &str| {
+            serde_json::json!({
+                "id": id, "type": kind, "url": "u", "time": "t", "releaseTime": "r", "sha1": "0"
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "latest": { "release": "26.4.1", "snapshot": "26.4.1" },
+            "versions": [
+                version("26.4.1", "release"),
+                version("26.4.1-rc-1", "snapshot"),
+                version("26.4", "release"),
+                version("1.20.1", "release"),
+                version("1.12.2", "release"),
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn installed_fabric(game: &str) -> FabricVersion {
+        FabricVersion {
+            id: format!("fabric-loader-0.20.1-{game}"),
+            game: game.to_owned(),
+            loader: "0.20.1".to_owned(),
+            state: better_legacy_core::LocalVersion::Installed,
+        }
+    }
+
+    /// Fabric supports all but 1.12.2.
+    fn supported() -> Vec<String> {
+        ["26.4.1", "26.4.1-rc-1", "26.4", "1.20.1"]
+            .map(str::to_owned)
+            .to_vec()
+    }
+
+    fn names(preferences: &Preferences, fabric: &[FabricVersion]) -> Vec<String> {
+        let manifest = manifest();
+        let local = LocalVersions::new();
+        version_list(&manifest, preferences, &local, fabric, &supported())
+            .into_iter()
+            .map(Selected::id)
+            .collect()
+    }
+
+    #[test]
+    fn fabric_is_listed_above_its_release_installed_or_not() {
+        let preferences = Preferences {
+            snapshots: true,
+            ..Preferences::default()
+        };
+        let fabric = [installed_fabric("26.4")];
+
+        assert_eq!(
+            names(&preferences, &fabric),
+            [
+                "fabric:26.4.1",
+                "26.4.1",
+                // Not offered for snapshots.
+                "26.4.1-rc-1",
+                "fabric-loader-0.20.1-26.4",
+                "26.4",
+                "fabric:1.20.1",
+                "1.20.1",
+                "1.12.2",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_preferences_hide_fabric_or_what_is_not_installed() {
+        let fabric = [installed_fabric("26.4")];
+        let hidden = Preferences {
+            modified: false,
+            ..Preferences::default()
+        };
+        assert_eq!(
+            names(&hidden, &fabric),
+            ["26.4.1", "26.4", "1.20.1", "1.12.2"]
+        );
+
+        let installed = Preferences {
+            only_installed: true,
+            ..Preferences::default()
+        };
+        assert_eq!(names(&installed, &fabric), ["fabric-loader-0.20.1-26.4"]);
+    }
+
+    #[test]
+    fn a_choice_of_new_fabric_becomes_the_installed_one() {
+        let manifest = manifest();
+        let chosen = |fabric: &[FabricVersion], id: &str| {
+            chosen_version(&manifest, fabric, id).map(Selected::id)
+        };
+
+        assert_eq!(chosen(&[], "fabric:26.4"), Some("fabric:26.4".to_owned()));
+        assert_eq!(
+            chosen(&[installed_fabric("26.4")], "fabric:26.4"),
+            Some("fabric-loader-0.20.1-26.4".to_owned())
+        );
+        assert_eq!(chosen(&[], "fabric:9.9"), None);
+        assert_eq!(chosen(&[], "26.4"), Some("26.4".to_owned()));
     }
 
     #[test]
