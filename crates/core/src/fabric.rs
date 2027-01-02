@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::catalog::{delete_version, fabric_versions};
+use crate::catalog::{LocalVersion, delete_version, fabric_versions, local_versions};
 use crate::download::Progress;
 use crate::error::{Error, Result};
 use crate::fetch::{Fetch, FetchStream};
@@ -28,6 +28,8 @@ use crate::version::{Arguments, Library, LibraryArtifact, LibraryDownloads, Rule
 use crate::version_id::VersionId;
 
 const META_URL: &str = "https://meta.fabricmc.net";
+/// The cached answer to which versions Fabric supports.
+const GAMES_FILE: &str = "fabric_games.json";
 /// How the ID of every Fabric profile starts. Vanilla IDs never do.
 const ID_PREFIX: &str = "fabric-loader-";
 /// The library of the loader itself, without its version.
@@ -307,6 +309,11 @@ struct LoaderVersion {
     stable: bool,
 }
 
+fn parse_games(bytes: &[u8]) -> Result<Vec<String>> {
+    let games: Vec<GameVersion> = parse(bytes, "the list of versions Fabric supports")?;
+    Ok(games.into_iter().map(|game| game.version).collect())
+}
+
 /// A profile that was downloaded and checked, ready to be stored.
 struct Downloaded {
     id: VersionId,
@@ -318,13 +325,29 @@ struct Downloaded {
 
 impl<F: Fetch> MetadataStore<F> {
     /// The Minecraft versions Fabric supports, newest first.
+    ///
+    /// Falls back to the answer of the last successful request, as the version
+    /// manifest does.
     pub async fn fabric_games(&self) -> Result<Vec<String>> {
-        let url = format!("{META_URL}/v2/versions/game");
-        let games: Vec<GameVersion> = parse(
-            &self.get(&url).await?,
-            "the list of versions Fabric supports",
-        )?;
-        Ok(games.into_iter().map(|game| game.version).collect())
+        match self.download_fabric_games().await {
+            Ok(games) => Ok(games),
+            Err(reason) => self.cached_fabric_games().ok_or(reason),
+        }
+    }
+
+    /// The list saved by the last successful request, without using the
+    /// network.
+    pub fn cached_fabric_games(&self) -> Option<Vec<String>> {
+        let bytes = fs::read(self.data_dir.join(GAMES_FILE)).ok()?;
+        parse_games(&bytes).ok()
+    }
+
+    async fn download_fabric_games(&self) -> Result<Vec<String>> {
+        let bytes = self.get(&format!("{META_URL}/v2/versions/game")).await?;
+        let games = parse_games(&bytes)?;
+        // Without the cache the list is only asked for again.
+        let _ = write_atomic(&self.data_dir.join(GAMES_FILE), &bytes);
+        Ok(games)
     }
 
     /// `wanted`, or else the newest stable loader for `game`.
@@ -455,19 +478,29 @@ where
     let info = merge(parent, &downloaded.profile)?;
     let id = downloaded.id;
 
-    // The marker comes first: a stored profile without one counts as complete.
-    let marker = incomplete_marker(&store.data_dir, &id);
-    write_atomic(&marker, b"").map_err(|source| Error::Io {
-        path: marker.clone(),
-        source,
-    })?;
+    // An update that changes nothing must not mark a working installation as
+    // incomplete, which cancelling it would leave behind.
     let path = profile_path(&store.data_dir, &id);
-    write_atomic(&path, &downloaded.bytes).map_err(|source| Error::Io { path, source })?;
+    let unchanged = local_versions(&store.data_dir).get(id.as_str())
+        == Some(&LocalVersion::Installed)
+        && fs::read(&path).is_ok_and(|stored| stored == downloaded.bytes)
+        && installer.is_complete(&id, &info).await?;
+
     let mods_dir = mods_dir(game_dir, game);
     create_dir(&mods_dir)?;
 
-    on_update(Update::Stage(Stage::GameFiles));
-    installer.install(&id, &info, progress()).await?;
+    if !unchanged {
+        // The marker comes first: a stored profile without one counts as complete.
+        let marker = incomplete_marker(&store.data_dir, &id);
+        write_atomic(&marker, b"").map_err(|source| Error::Io {
+            path: marker.clone(),
+            source,
+        })?;
+        write_atomic(&path, &downloaded.bytes).map_err(|source| Error::Io { path, source })?;
+
+        on_update(Update::Stage(Stage::GameFiles));
+        installer.install(&id, &info, progress()).await?;
+    }
 
     on_update(Update::Stage(Stage::Java));
     let java = installer

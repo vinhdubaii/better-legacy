@@ -169,6 +169,10 @@ impl Worker {
         let store = MetadataStore::new(&self.data_dir, self.fetcher.clone());
         let outbox = self.outbox.clone();
         self.spawn(async move {
+            // The saved list keeps Fabric listed while the network is asked.
+            if let Some(games) = store.cached_fabric_games() {
+                outbox.send(Event::FabricGames(Ok(games)));
+            }
             let games = store.fabric_games().await.map_err(|error| {
                 Problem::new("Could not get the versions Fabric supports", &error)
             });

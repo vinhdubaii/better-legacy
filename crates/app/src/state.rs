@@ -234,6 +234,22 @@ pub fn chosen_version<'a>(
     chosen_fabric(fabric, id)
         .map(Selected::Fabric)
         .or_else(|| manifest.find(id).map(Selected::Vanilla))
+        .or_else(|| vanilla_of_fabric(manifest, id).map(Selected::Vanilla))
+}
+
+/// The Minecraft version of a Fabric choice whose Fabric version is gone.
+fn vanilla_of_fabric<'a>(manifest: &'a VersionManifest, id: &str) -> Option<&'a ManifestVersion> {
+    let rest = id.strip_prefix("fabric-loader-")?;
+    // Both the loader and the Minecraft version may contain `-`, so the longest
+    // listed version the ID ends with is the one.
+    manifest
+        .versions
+        .iter()
+        .filter(|version| {
+            rest.strip_suffix(version.id.as_str())
+                .is_some_and(|loader| loader.ends_with('-'))
+        })
+        .max_by_key(|version| version.id.len())
 }
 
 /// The versions to choose from, newest first, with Fabric directly above the
@@ -559,6 +575,15 @@ mod tests {
             Some("fabric-loader-0.20.1-26.4".to_owned())
         );
         assert_eq!(chosen(&[], "fabric:9.9"), None);
+        // A deleted Fabric version leaves its Minecraft version chosen.
+        assert_eq!(
+            chosen(&[], "fabric-loader-0.20.1-26.4"),
+            Some("26.4".to_owned())
+        );
+        assert_eq!(
+            chosen(&[], "fabric-loader-0.21.0-beta.1-26.4.1-rc-1"),
+            Some("26.4.1-rc-1".to_owned())
+        );
         assert_eq!(chosen(&[], "26.4"), Some("26.4".to_owned()));
     }
 

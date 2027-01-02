@@ -604,3 +604,47 @@ async fn deleting_fabric_keeps_the_rest_and_guards_its_vanilla_version() {
     };
     assert!(matches!(error, Error::UnknownVersion(_)), "{error:?}");
 }
+
+#[tokio::test]
+async fn the_supported_versions_are_remembered_offline() {
+    let fixture = Fixture::new();
+    assert!(fixture.store().cached_fabric_games().is_none());
+    let online = fixture.store().fabric_games().await.unwrap();
+
+    fixture.network.go_offline();
+
+    assert_eq!(fixture.store().fabric_games().await.unwrap(), online);
+    assert_eq!(fixture.store().cached_fabric_games(), Some(online));
+    fs::remove_file(fixture.path("fabric_games.json")).unwrap();
+    let error = fixture.store().fabric_games().await.unwrap_err();
+    assert!(matches!(error, Error::Network { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn updating_to_the_same_loader_never_marks_it_incomplete() {
+    let fixture = Fixture::new();
+    let fabric = fixture.install("26.3", None).await.unwrap();
+    let marker = fixture.path("incomplete").join(fabric.id.as_str());
+    let seen = Arc::new(Mutex::new(false));
+
+    let (watched, flag) = (marker.clone(), Arc::clone(&seen));
+    install_fabric(
+        &fixture.store(),
+        &fixture.installer(),
+        &fixture.manifest,
+        &VersionId::new("26.3").unwrap(),
+        None,
+        &fixture.game_dir(),
+        move |_| *flag.lock().unwrap() |= watched.exists(),
+    )
+    .await
+    .unwrap();
+
+    assert!(!*seen.lock().unwrap());
+    assert!(!marker.exists());
+
+    // A damaged installation is still repaired.
+    fs::remove_file(fixture.library(ASM)).unwrap();
+    fixture.install("26.3", None).await.unwrap();
+    assert_eq!(read(&fixture.library(ASM)), ASM);
+}

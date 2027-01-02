@@ -9,7 +9,7 @@ use crate::assets::{AssetIndexFile, object_url};
 use crate::download::{DownloadOptions, FileTask, Progress, Summary, Tracker, download_all};
 use crate::error::{Error, Result};
 use crate::fetch::{FetchStream, HttpFetcher};
-use crate::files::write_atomic;
+use crate::files::{Existing, check_file, write_atomic};
 use crate::libraries;
 use crate::paths;
 use crate::rules::Platform;
@@ -106,6 +106,31 @@ impl<F: FetchStream + Send + Sync + 'static> Installer<F> {
             })?;
         }
         Ok(summary)
+    }
+
+    /// Whether every file of `info` is there and correct. Writes nothing.
+    pub(crate) async fn is_complete(&self, id: &VersionId, info: &VersionInfo) -> Result<bool> {
+        let mut files = self.version_files(id, info)?;
+        let Some(index) = &info.asset_index else {
+            return Err(missing(id, "asset index"));
+        };
+        let index_name = format!("{}.json", paths::file_name(&index.id)?);
+        let index_path = self.data_dir.join("assets/indexes").join(index_name);
+        let sha1 = index.sha1.to_ascii_lowercase();
+        if check_file(&index_path, Some(index.size), &sha1) != Existing::Valid {
+            return Ok(false);
+        }
+        self.add_assets(id, &index_path, &mut files)?;
+        let files = without_duplicates(files)?;
+        // Hashing takes a while, so it is kept off the async threads.
+        let valid = tokio::task::spawn_blocking(move || {
+            files
+                .iter()
+                .all(|file| check_file(&file.path, file.size, &file.sha1) == Existing::Valid)
+        });
+        Ok(valid
+            .await
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic())))
     }
 
     /// The files named directly by the version JSON.

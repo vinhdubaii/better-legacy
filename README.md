@@ -138,6 +138,9 @@ Worlds, settings and resource packs are shared with vanilla.
   its loader until **Update loader** is pressed (or `fabric install` is run
   again). The old one is removed only after the new one is complete, so there is
   one Fabric version for each Minecraft version.
+- The list of versions Fabric supports is cached, so the Fabric entries stay
+  listed without a network.
+- **Update loader** with no newer loader leaves a complete installation as it is.
 - Deleting Fabric removes only its own folder. A vanilla version cannot be
   deleted while Fabric is installed for it.
 - The loader, and on older Minecraft the intermediary mappings, are listed

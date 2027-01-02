@@ -279,10 +279,13 @@ impl App {
         version_list(manifest, preferences, &self.local, &self.fabric, supported)
     }
 
-    /// Why Fabric is missing from the version list, unless it is hidden.
+    /// Why Fabric is missing from the version list, if that matters: there is no
+    /// saved list either, and uninstalled Fabric versions would be listed.
     pub fn fabric_problem(&self) -> Option<&Problem> {
+        let preferences = &self.settings.preferences;
+        let offered = preferences.modified && !preferences.only_installed;
         match &self.fabric_games {
-            Some(Err(problem)) if self.settings.preferences.modified => Some(problem),
+            Some(Err(problem)) if offered => Some(problem),
             _ => None,
         }
     }
